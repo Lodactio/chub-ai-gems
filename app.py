@@ -123,7 +123,7 @@ def get_seasonal_topic():
     return {'query': '', 'emoji': '🧛', 'label': 'Goth', 'min_favs': 0, 'tags': 'goth,gothic'}
 
 app = Flask(__name__)
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s:%(name)s:%(message)s')
 
 # ─── Basic Auth (toggleable) ───
 # Enable by setting GEMS_AUTH_ENABLED=true and a username/password:
