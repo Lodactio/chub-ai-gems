@@ -10,8 +10,8 @@ import threading
 import requests
 from xml.sax.saxutils import escape as xml_escape
 from functools import wraps
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from flask import Flask, render_template_string, request, jsonify, Response
 from datetime import datetime, timezone
 
@@ -43,6 +43,8 @@ SEARCH_READ_TIMEOUT_SECONDS = 45
 SHOWCASE_READ_TIMEOUT_SECONDS = 30
 SEARCH_FETCH_WORKERS = 8
 SHOWCASE_FETCH_WORKERS = 10
+CHUB_MAX_CONCURRENT_REQUESTS = 4  # process-wide cap on Chub requests in flight (search + showcase)
+CHUB_RATE_WINDOW_SECONDS = 60  # window for the rolling Chub request count in warnings
 SHOWCASE_FETCH_LIMIT = 60
 SHOWCASE_MIN_CHATS = 5
 SHOWCASE_MIN_MESSAGES = 20
@@ -123,7 +125,7 @@ def get_seasonal_topic():
     return {'query': '', 'emoji': '🧛', 'label': 'Goth', 'min_favs': 0, 'tags': 'goth,gothic'}
 
 app = Flask(__name__)
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s:%(name)s:%(message)s')
 
 # ─── Basic Auth (toggleable) ───
 # Enable by setting GEMS_AUTH_ENABLED=true and a username/password:
@@ -195,13 +197,21 @@ SHOWCASE_TOPICS = [
     {'query': '',            'emoji': '💕', 'label': 'Romance',          'min_favs': 0,  'tags': 'romance,dating,relationship,slowburn,Enemies to Lovers,yandere,tsundere,deredere,kuudere,caring'},
     {'query': '',    'emoji': '🚀', 'label': 'Science Fiction',  'min_favs': 0,   'tags': 'Sci-fi,Science Fiction,Cyberpunk,Space,Robot Girl,Robot,Android,AI,Science'},
     {'query': '',             'emoji': '⚔️', 'label': 'Isekai',           'min_favs': 0, 'tags': 'isekai,reincarnation'},
-    get_seasonal_topic(),
     {'query': '',              'emoji': '🌸', 'label': 'Anime',            'min_favs': 0,   'tags': 'anime,manga,waifu,anime game characters,webtoon,kemonomimi,mecha'},
     {'query': 'Roleplay',           'emoji': '🎭', 'label': 'Roleplay',         'min_favs': 0,   'tags': 'roleplay,rp'},
     {'query': '',  'emoji': '🧟', 'label': 'Apocalypse',       'min_favs': 0,   'tags': 'apocalypse,Post-apocalypse,zombies,zombie Apocalypse', 'exclude_tags': ['futanari', 'gentle femdom']},
     {'query': '',          'emoji': '💛', 'label': 'Wholesome',        'min_favs': 0,   'tags': 'wholesome,cute,comfort,fluff', 'exclude_tags': ['angst', 'rude', 'public humiliation']},
     {'query': '',     'emoji': '☯', 'label': 'The Dao',        'min_favs': 0,   'tags': 'wuxia,xianxia,cultivation,dual cultivation,murim,ancient china,china'},
 ]
+
+
+def _showcase_topics():
+    """Return the showcase topics with today's seasonal topic in its usual slot."""
+    topics = list(SHOWCASE_TOPICS)
+    anchor = next(i for i, t in enumerate(SHOWCASE_TOPICS) if t['label'] == 'Isekai')
+    topics.insert(anchor + 1, get_seasonal_topic())
+    return topics
+
 
 # Simple in-memory cache for showcase data
 _showcase_cache = {'data': None, 'ts': 0}
@@ -252,8 +262,56 @@ def calculate_gem_scores(cards):
     return cards
 
 
+def _describe_non_200(r):
+    """One-line summary of a non-200 response: status, diagnostic headers, body excerpt."""
+    parts = [str(r.status_code)]
+    for h in ('server', 'cf-mitigated', 'cf-ray', 'retry-after', 'content-type'):
+        if r.headers.get(h):
+            parts.append(f"{h}={r.headers.get(h)}")
+    body = ' '.join((r.text or '')[:200].split())
+    parts.append(f"body={body!r}")
+    return ' '.join(parts)
+
+
+class ChubBlockedError(Exception):
+    """Chub answered 403/429: further requests in this search would be refused too."""
+    def __init__(self, status_code, retry_after=None):
+        super().__init__(status_code, retry_after)
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+_chub_slots = threading.BoundedSemaphore(CHUB_MAX_CONCURRENT_REQUESTS)
+_chub_request_times = deque()
+_chub_request_lock = threading.Lock()
+
+
+def _prune_chub_request_times(now):
+    cutoff = now - CHUB_RATE_WINDOW_SECONDS
+    while _chub_request_times and _chub_request_times[0] < cutoff:
+        _chub_request_times.popleft()
+
+
+def _chub_recent_requests():
+    """Number of Chub requests this process started in the last CHUB_RATE_WINDOW_SECONDS."""
+    with _chub_request_lock:
+        _prune_chub_request_times(time.monotonic())
+        return len(_chub_request_times)
+
+
+def _chub_get(url, **kwargs):
+    """requests.get for Chub: at most CHUB_MAX_CONCURRENT_REQUESTS in flight, each one counted."""
+    with _chub_slots:
+        now = time.monotonic()
+        with _chub_request_lock:
+            _prune_chub_request_times(now)
+            _chub_request_times.append(now)
+        return requests.get(url, **kwargs)
+
+
 def fetch_chub_page(query, api_page, sort_by, nsfw, headers, topics='', inclusive_or=True,
                     min_days_ago=None, max_days_ago=None):
+    """Return (nodes, total match count or None if Chub didn't say), or None on failure."""
     url = "https://api.chub.ai/search"
     params = {
         'search': query,
@@ -273,20 +331,27 @@ def fetch_chub_page(query, api_page, sort_by, nsfw, headers, topics='', inclusiv
     if max_days_ago is not None:
         params['max_days_ago'] = str(max_days_ago)
     try:
-        r = requests.get(
+        r = _chub_get(
             url,
             params=params,
             headers=headers,
             timeout=(API_CONNECT_TIMEOUT_SECONDS, SEARCH_READ_TIMEOUT_SECONDS)
         )
         if r.status_code != 200:
-            app.logger.warning(f"Chub fetch non-200 (sort={sort_by} page={api_page}): {r.status_code}")
-            return []
-        data = r.json()
-        return data.get('data', {}).get('nodes', [])
+            app.logger.warning(f"Chub fetch non-200 (sort={sort_by} page={api_page}): {_describe_non_200(r)} [{_chub_recent_requests()} Chub requests in last {CHUB_RATE_WINDOW_SECONDS}s]")
+            if r.status_code in (403, 429):
+                raise ChubBlockedError(r.status_code, r.headers.get('retry-after'))
+            return None
+        data = r.json().get('data', {})
+        count = data.get('count')
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            count = None
+        return data.get('nodes', []), count
+    except (requests.exceptions.Timeout, ChubBlockedError):
+        raise  # let the caller tell timeouts (504) and blocks from other failures (502)
     except Exception as e:
         app.logger.warning(f"Chub fetch failed (sort={sort_by} page={api_page}): {e}")
-        return []
+        return None
 
 
 def fetch_showcase_topic(topic, headers):
@@ -311,15 +376,15 @@ def fetch_showcase_topic(topic, headers):
         else:
             params['inclusive_or'] = 'true'
     try:
-        r = requests.get(
+        r = _chub_get(
             url,
             params=params,
             headers=headers,
             timeout=(API_CONNECT_TIMEOUT_SECONDS, SHOWCASE_READ_TIMEOUT_SECONDS)
         )
         if r.status_code != 200:
-            app.logger.warning(f"Showcase fetch non-200 (topic={topic.get('label')}): {r.status_code}")
-            return []
+            app.logger.warning(f"Showcase fetch non-200 (topic={topic.get('label')}): {_describe_non_200(r)} [{_chub_recent_requests()} Chub requests in last {CHUB_RATE_WINDOW_SECONDS}s]")
+            return None
         data = r.json()
         nodes = data.get('data', {}).get('nodes', [])
 
@@ -371,7 +436,7 @@ def fetch_showcase_topic(topic, headers):
         return cards[:SHOWCASE_CARDS_PER_TOPIC]
     except Exception as e:
         app.logger.warning(f"Showcase topic '{topic.get('label')}' failed: {e}")
-        return []
+        return None
 
 
 def get_showcase_data():
@@ -386,6 +451,8 @@ def get_showcase_data():
         if _showcase_cache['data'] and (now - _showcase_cache['ts']) < SHOWCASE_CACHE_TTL:
             return _showcase_cache['data']
 
+        topics = _showcase_topics()
+
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
                           'AppleWebKit/537.36 (KHTML, like Gecko) '
@@ -393,14 +460,18 @@ def get_showcase_data():
         }
 
         result = []
+        failed = 0
         with ThreadPoolExecutor(max_workers=SHOWCASE_FETCH_WORKERS) as executor:
             futures = {
             executor.submit(fetch_showcase_topic, t, headers): t
-            for t in SHOWCASE_TOPICS
+            for t in topics
         }
             for future in as_completed(futures):
                 topic = futures[future]
                 cards = future.result()
+                if cards is None:
+                    failed += 1
+                    cards = []
                 result.append({
                     'query': topic['query'],
                     'emoji': topic['emoji'],
@@ -413,10 +484,17 @@ def get_showcase_data():
                 })
 
         # Preserve the original topic order
-        order = {t['label']: i for i, t in enumerate(SHOWCASE_TOPICS)}
+        order = {t['label']: i for i, t in enumerate(topics)}
         result.sort(key=lambda x: order.get(x['label'], 99))
 
-        _showcase_cache = {'data': result, 'ts': now}
+        if failed == len(topics):
+            app.logger.warning(f"Showcase refresh: all {failed} topics failed; "
+                               f"{_chub_recent_requests()} Chub requests in last {CHUB_RATE_WINDOW_SECONDS}s")
+        if failed == len(topics) and _showcase_cache['data']:
+            # Every topic failed: keep serving the previous data
+            result = _showcase_cache['data']
+        # On any failure, retry in 5 minutes rather than refetching on every page load
+        _showcase_cache = {'data': result, 'ts': now if not failed else now - SHOWCASE_CACHE_TTL + 300}
         return result
 
 
@@ -1555,20 +1633,58 @@ def query_api():
 
         card_map = {}
         total_raw = 0
-
-        jobs = []
-        for sort_by in SORT_STRATEGIES:
-            for pg in range(1, PAGES_PER_SORT + 1):
-                jobs.append((sort_by, pg))
+        failed = 0
+        timed_out = 0
+        blocked = None
 
         with ThreadPoolExecutor(max_workers=SEARCH_FETCH_WORKERS) as executor:
-            futures = {
-                executor.submit(fetch_chub_page, query, pg, sort_by, nsfw, headers, topics, inclusive_or, min_days_ago, max_days_ago): (sort_by, pg)
-                for sort_by, pg in jobs
-            }
-            for future in as_completed(futures):
+            futures = {}
+            pending = set()
+
+            def submit(sort_by, pg):
+                future = executor.submit(fetch_chub_page, query, pg, sort_by, nsfw, headers, topics, inclusive_or, min_days_ago, max_days_ago)
+                futures[future] = (sort_by, pg)
+                pending.add(future)
+
+            def completed():
+                # like as_completed, but also yields futures submitted while iterating
+                while pending:
+                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        pending.discard(future)
+                        yield future
+
+            # Page 1 of each sort first: its match count says how many more pages exist
+            for sort_by in SORT_STRATEGIES:
+                submit(sort_by, 1)
+            for future in completed():
                 sort_by, pg = futures[future]
-                nodes = future.result()
+                try:
+                    result = future.result()
+                except requests.exceptions.Timeout:
+                    app.logger.warning(f"Chub fetch timed out (sort={sort_by} page={pg})")
+                    result = None
+                    timed_out += 1
+                except ChubBlockedError as e:
+                    # Chub is refusing us: drop the queued pages instead of sending them too
+                    blocked = e
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    finished = sum(1 for f in futures if f.done() and not f.cancelled())
+                    in_flight = sum(1 for f in futures if not f.done())
+                    app.logger.warning(
+                        f"Chub search blocked (query={query!r} topics={topics!r} status={e.status_code}): "
+                        f"{finished} requests completed, {in_flight} in flight, "
+                        f"{_chub_recent_requests()} Chub requests in last {CHUB_RATE_WINDOW_SECONDS}s")
+                    break
+                nodes, count = result if result is not None else (None, None)
+                if pg == 1:
+                    # Unknown count (missing, or page 1 failed): fetch every page as before
+                    pages = PAGES_PER_SORT if count is None else min(PAGES_PER_SORT, math.ceil(count / API_PER_PAGE))
+                    for next_pg in range(2, pages + 1):
+                        submit(sort_by, next_pg)
+                if nodes is None:
+                    failed += 1
+                    continue
                 total_raw += len(nodes)
                 for node in nodes:
                     fp = node.get('fullPath', '')
@@ -1583,6 +1699,17 @@ def query_api():
                             card_map[fp]['node']['topics'] = list(existing | incoming)
                     else:
                         card_map[fp] = {'node': node, 'found_in': {sort_by}}
+
+        if blocked or failed == len(futures):
+            # Nothing (usable) came back: report the upstream failure and don't cache it
+            if blocked:
+                resp = jsonify({'error': f'Chub is refusing requests right now (HTTP {blocked.status_code}). Try again later.'})
+                if blocked.retry_after:
+                    resp.headers['Retry-After'] = blocked.retry_after
+                return resp, 502
+            if timed_out:
+                return jsonify({'error': 'Chub API timed out.'}), 504
+            return jsonify({'error': 'Could not connect to Chub API.'}), 502
 
         pool_unique = len(card_map)
 
@@ -1643,6 +1770,10 @@ def query_api():
         new_entry = {'processed': processed, 'total': len(processed),
                      'pool_size_raw': total_raw, 'pool_size_unique': pool_unique, 'ts': now}
 
+        if failed:
+            # Partial results: serve them, but don't cache so the next request retries
+            return jsonify(_sorted_response(new_entry, sort_strategy))
+
         with _search_lock:
             _search_cache[cache_key] = new_entry
             stale = [k for k, v in _search_cache.items() if (now - v['ts']) > SEARCH_CACHE_TTL * SEARCH_CACHE_STALE_TTL_MULTIPLIER]
@@ -1668,8 +1799,8 @@ if __name__ == '__main__':
     print("=" * STARTUP_SEPARATOR_WIDTH)
     print("  💎 Chub AI Gems — Showcase Banner + Horizontal Cards")
     print("=" * STARTUP_SEPARATOR_WIDTH)
-    print(f"  Search: {len(SORT_STRATEGIES)} pools × {PAGES_PER_SORT} pages = {total_calls} calls")
-    print(f"  Showcase: {len(SHOWCASE_TOPICS)} topics × top {SHOWCASE_CARDS_PER_TOPIC} each (cached {SHOWCASE_CACHE_TTL}s)")
+    print(f"  Search: {len(SORT_STRATEGIES)} pools × up to {PAGES_PER_SORT} pages = up to {total_calls} calls")
+    print(f"  Showcase: {len(_showcase_topics())} topics × top {SHOWCASE_CARDS_PER_TOPIC} each (cached {SHOWCASE_CACHE_TTL}s)")
     print(f"  Gem = (depth/med + conv/med) × log(favs + 1)")
     if AUTH_ENABLED:
         print(f"  Basic auth: ENABLED (user: {AUTH_USERNAME})")
