@@ -487,6 +487,9 @@ def get_showcase_data():
         order = {t['label']: i for i, t in enumerate(topics)}
         result.sort(key=lambda x: order.get(x['label'], 99))
 
+        if failed == len(topics):
+            app.logger.warning(f"Showcase refresh: all {failed} topics failed; "
+                               f"{_chub_recent_requests()} Chub requests in last {CHUB_RATE_WINDOW_SECONDS}s")
         if failed == len(topics) and _showcase_cache['data']:
             # Every topic failed: keep serving the previous data
             result = _showcase_cache['data']
@@ -1666,6 +1669,12 @@ def query_api():
                     # Chub is refusing us: drop the queued pages instead of sending them too
                     blocked = e
                     executor.shutdown(wait=False, cancel_futures=True)
+                    finished = sum(1 for f in futures if f.done() and not f.cancelled())
+                    in_flight = sum(1 for f in futures if not f.done())
+                    app.logger.warning(
+                        f"Chub search blocked (query={query!r} topics={topics!r} status={e.status_code}): "
+                        f"{finished} requests completed, {in_flight} in flight, "
+                        f"{_chub_recent_requests()} Chub requests in last {CHUB_RATE_WINDOW_SECONDS}s")
                     break
                 nodes, count = result if result is not None else (None, None)
                 if pg == 1:
