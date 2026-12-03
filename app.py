@@ -10,7 +10,7 @@ import threading
 import requests
 from xml.sax.saxutils import escape as xml_escape
 from functools import wraps
-from collections import defaultdict
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from flask import Flask, render_template_string, request, jsonify, Response
 from datetime import datetime, timezone
@@ -43,6 +43,8 @@ SEARCH_READ_TIMEOUT_SECONDS = 45
 SHOWCASE_READ_TIMEOUT_SECONDS = 30
 SEARCH_FETCH_WORKERS = 8
 SHOWCASE_FETCH_WORKERS = 10
+CHUB_MAX_CONCURRENT_REQUESTS = 4  # process-wide cap on Chub requests in flight (search + showcase)
+CHUB_RATE_WINDOW_SECONDS = 60  # window for the rolling Chub request count in warnings
 SHOWCASE_FETCH_LIMIT = 60
 SHOWCASE_MIN_CHATS = 5
 SHOWCASE_MIN_MESSAGES = 20
@@ -279,6 +281,34 @@ class ChubBlockedError(Exception):
         self.retry_after = retry_after
 
 
+_chub_slots = threading.BoundedSemaphore(CHUB_MAX_CONCURRENT_REQUESTS)
+_chub_request_times = deque()
+_chub_request_lock = threading.Lock()
+
+
+def _prune_chub_request_times(now):
+    cutoff = now - CHUB_RATE_WINDOW_SECONDS
+    while _chub_request_times and _chub_request_times[0] < cutoff:
+        _chub_request_times.popleft()
+
+
+def _chub_recent_requests():
+    """Number of Chub requests this process started in the last CHUB_RATE_WINDOW_SECONDS."""
+    with _chub_request_lock:
+        _prune_chub_request_times(time.monotonic())
+        return len(_chub_request_times)
+
+
+def _chub_get(url, **kwargs):
+    """requests.get for Chub: at most CHUB_MAX_CONCURRENT_REQUESTS in flight, each one counted."""
+    with _chub_slots:
+        now = time.monotonic()
+        with _chub_request_lock:
+            _prune_chub_request_times(now)
+            _chub_request_times.append(now)
+        return requests.get(url, **kwargs)
+
+
 def fetch_chub_page(query, api_page, sort_by, nsfw, headers, topics='', inclusive_or=True,
                     min_days_ago=None, max_days_ago=None):
     url = "https://api.chub.ai/search"
@@ -300,14 +330,14 @@ def fetch_chub_page(query, api_page, sort_by, nsfw, headers, topics='', inclusiv
     if max_days_ago is not None:
         params['max_days_ago'] = str(max_days_ago)
     try:
-        r = requests.get(
+        r = _chub_get(
             url,
             params=params,
             headers=headers,
             timeout=(API_CONNECT_TIMEOUT_SECONDS, SEARCH_READ_TIMEOUT_SECONDS)
         )
         if r.status_code != 200:
-            app.logger.warning(f"Chub fetch non-200 (sort={sort_by} page={api_page}): {_describe_non_200(r)}")
+            app.logger.warning(f"Chub fetch non-200 (sort={sort_by} page={api_page}): {_describe_non_200(r)} [{_chub_recent_requests()} Chub requests in last {CHUB_RATE_WINDOW_SECONDS}s]")
             if r.status_code in (403, 429):
                 raise ChubBlockedError(r.status_code, r.headers.get('retry-after'))
             return None
@@ -342,14 +372,14 @@ def fetch_showcase_topic(topic, headers):
         else:
             params['inclusive_or'] = 'true'
     try:
-        r = requests.get(
+        r = _chub_get(
             url,
             params=params,
             headers=headers,
             timeout=(API_CONNECT_TIMEOUT_SECONDS, SHOWCASE_READ_TIMEOUT_SECONDS)
         )
         if r.status_code != 200:
-            app.logger.warning(f"Showcase fetch non-200 (topic={topic.get('label')}): {_describe_non_200(r)}")
+            app.logger.warning(f"Showcase fetch non-200 (topic={topic.get('label')}): {_describe_non_200(r)} [{_chub_recent_requests()} Chub requests in last {CHUB_RATE_WINDOW_SECONDS}s]")
             return None
         data = r.json()
         nodes = data.get('data', {}).get('nodes', [])
