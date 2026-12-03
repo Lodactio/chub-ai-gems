@@ -20,6 +20,7 @@ def reset_state():
         app_module._search_cache.clear()
         app_module._showcase_cache.update({'data': None, 'ts': 0})
         app_module._rate_limits.clear()
+        app_module._chub_request_times.clear()
     clear()
     yield
     clear()
@@ -38,11 +39,15 @@ def sample_nodes():
 
 
 class FakeResponse:
-    def __init__(self, status_code=200, nodes=None, headers=None, text=''):
+    def __init__(self, status_code=200, nodes=None, headers=None, text='', count=None):
         self.status_code = status_code
+        self._count = count
         self._nodes = nodes or []
         self.headers = CaseInsensitiveDict(headers or {})
         self.text = text
 
     def json(self):
-        return {'data': {'nodes': self._nodes}}
+        data = {'nodes': self._nodes}
+        if self._count is not None:
+            data['count'] = self._count
+        return {'data': data}
