@@ -271,6 +271,14 @@ def _describe_non_200(r):
     return ' '.join(parts)
 
 
+class ChubBlockedError(Exception):
+    """Chub answered 403/429: further requests in this search would be refused too."""
+    def __init__(self, status_code, retry_after=None):
+        super().__init__(status_code, retry_after)
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
 def fetch_chub_page(query, api_page, sort_by, nsfw, headers, topics='', inclusive_or=True,
                     min_days_ago=None, max_days_ago=None):
     url = "https://api.chub.ai/search"
@@ -300,11 +308,13 @@ def fetch_chub_page(query, api_page, sort_by, nsfw, headers, topics='', inclusiv
         )
         if r.status_code != 200:
             app.logger.warning(f"Chub fetch non-200 (sort={sort_by} page={api_page}): {_describe_non_200(r)}")
+            if r.status_code in (403, 429):
+                raise ChubBlockedError(r.status_code, r.headers.get('retry-after'))
             return None
         data = r.json()
         return data.get('data', {}).get('nodes', [])
-    except requests.exceptions.Timeout:
-        raise  # let the caller tell timeouts (504) from other failures (502)
+    except (requests.exceptions.Timeout, ChubBlockedError):
+        raise  # let the caller tell timeouts (504) and blocks from other failures (502)
     except Exception as e:
         app.logger.warning(f"Chub fetch failed (sort={sort_by} page={api_page}): {e}")
         return None
@@ -1588,6 +1598,7 @@ def query_api():
         total_raw = 0
         failed = 0
         timed_out = 0
+        blocked = None
 
         jobs = []
         for sort_by in SORT_STRATEGIES:
@@ -1607,6 +1618,11 @@ def query_api():
                     app.logger.warning(f"Chub fetch timed out (sort={sort_by} page={pg})")
                     nodes = None
                     timed_out += 1
+                except ChubBlockedError as e:
+                    # Chub is refusing us: drop the queued pages instead of sending them too
+                    blocked = e
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    break
                 if nodes is None:
                     failed += 1
                     continue
@@ -1625,8 +1641,13 @@ def query_api():
                     else:
                         card_map[fp] = {'node': node, 'found_in': {sort_by}}
 
-        if failed == len(jobs):
-            # Nothing came back: report the upstream failure and don't cache it
+        if blocked or failed == len(jobs):
+            # Nothing (usable) came back: report the upstream failure and don't cache it
+            if blocked:
+                resp = jsonify({'error': f'Chub is refusing requests right now (HTTP {blocked.status_code}). Try again later.'})
+                if blocked.retry_after:
+                    resp.headers['Retry-After'] = blocked.retry_after
+                return resp, 502
             if timed_out:
                 return jsonify({'error': 'Chub API timed out.'}), 504
             return jsonify({'error': 'Could not connect to Chub API.'}), 502
