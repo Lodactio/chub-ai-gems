@@ -260,6 +260,17 @@ def calculate_gem_scores(cards):
     return cards
 
 
+def _describe_non_200(r):
+    """One-line summary of a non-200 response: status, diagnostic headers, body excerpt."""
+    parts = [str(r.status_code)]
+    for h in ('server', 'cf-mitigated', 'cf-ray', 'retry-after', 'content-type'):
+        if r.headers.get(h):
+            parts.append(f"{h}={r.headers.get(h)}")
+    body = ' '.join((r.text or '')[:200].split())
+    parts.append(f"body={body!r}")
+    return ' '.join(parts)
+
+
 def fetch_chub_page(query, api_page, sort_by, nsfw, headers, topics='', inclusive_or=True,
                     min_days_ago=None, max_days_ago=None):
     url = "https://api.chub.ai/search"
@@ -288,7 +299,7 @@ def fetch_chub_page(query, api_page, sort_by, nsfw, headers, topics='', inclusiv
             timeout=(API_CONNECT_TIMEOUT_SECONDS, SEARCH_READ_TIMEOUT_SECONDS)
         )
         if r.status_code != 200:
-            app.logger.warning(f"Chub fetch non-200 (sort={sort_by} page={api_page}): {r.status_code}")
+            app.logger.warning(f"Chub fetch non-200 (sort={sort_by} page={api_page}): {_describe_non_200(r)}")
             return None
         data = r.json()
         return data.get('data', {}).get('nodes', [])
@@ -328,7 +339,7 @@ def fetch_showcase_topic(topic, headers):
             timeout=(API_CONNECT_TIMEOUT_SECONDS, SHOWCASE_READ_TIMEOUT_SECONDS)
         )
         if r.status_code != 200:
-            app.logger.warning(f"Showcase fetch non-200 (topic={topic.get('label')}): {r.status_code}")
+            app.logger.warning(f"Showcase fetch non-200 (topic={topic.get('label')}): {_describe_non_200(r)}")
             return None
         data = r.json()
         nodes = data.get('data', {}).get('nodes', [])
