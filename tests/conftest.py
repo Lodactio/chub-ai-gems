@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from requests.structures import CaseInsensitiveDict
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -37,9 +38,11 @@ def sample_nodes():
 
 
 class FakeResponse:
-    def __init__(self, status_code=200, nodes=None):
+    def __init__(self, status_code=200, nodes=None, headers=None, text=''):
         self.status_code = status_code
         self._nodes = nodes or []
+        self.headers = CaseInsensitiveDict(headers or {})
+        self.text = text
 
     def json(self):
         return {'data': {'nodes': self._nodes}}
