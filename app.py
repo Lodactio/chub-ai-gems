@@ -11,7 +11,7 @@ import requests
 from xml.sax.saxutils import escape as xml_escape
 from functools import wraps
 from collections import defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from flask import Flask, render_template_string, request, jsonify, Response
 from datetime import datetime, timezone
 
@@ -311,6 +311,7 @@ def _chub_get(url, **kwargs):
 
 def fetch_chub_page(query, api_page, sort_by, nsfw, headers, topics='', inclusive_or=True,
                     min_days_ago=None, max_days_ago=None):
+    """Return (nodes, total match count or None if Chub didn't say), or None on failure."""
     url = "https://api.chub.ai/search"
     params = {
         'search': query,
@@ -341,8 +342,11 @@ def fetch_chub_page(query, api_page, sort_by, nsfw, headers, topics='', inclusiv
             if r.status_code in (403, 429):
                 raise ChubBlockedError(r.status_code, r.headers.get('retry-after'))
             return None
-        data = r.json()
-        return data.get('data', {}).get('nodes', [])
+        data = r.json().get('data', {})
+        count = data.get('count')
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            count = None
+        return data.get('nodes', []), count
     except (requests.exceptions.Timeout, ChubBlockedError):
         raise  # let the caller tell timeouts (504) and blocks from other failures (502)
     except Exception as e:
@@ -1630,29 +1634,45 @@ def query_api():
         timed_out = 0
         blocked = None
 
-        jobs = []
-        for sort_by in SORT_STRATEGIES:
-            for pg in range(1, PAGES_PER_SORT + 1):
-                jobs.append((sort_by, pg))
-
         with ThreadPoolExecutor(max_workers=SEARCH_FETCH_WORKERS) as executor:
-            futures = {
-                executor.submit(fetch_chub_page, query, pg, sort_by, nsfw, headers, topics, inclusive_or, min_days_ago, max_days_ago): (sort_by, pg)
-                for sort_by, pg in jobs
-            }
-            for future in as_completed(futures):
+            futures = {}
+            pending = set()
+
+            def submit(sort_by, pg):
+                future = executor.submit(fetch_chub_page, query, pg, sort_by, nsfw, headers, topics, inclusive_or, min_days_ago, max_days_ago)
+                futures[future] = (sort_by, pg)
+                pending.add(future)
+
+            def completed():
+                # like as_completed, but also yields futures submitted while iterating
+                while pending:
+                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        pending.discard(future)
+                        yield future
+
+            # Page 1 of each sort first: its match count says how many more pages exist
+            for sort_by in SORT_STRATEGIES:
+                submit(sort_by, 1)
+            for future in completed():
                 sort_by, pg = futures[future]
                 try:
-                    nodes = future.result()
+                    result = future.result()
                 except requests.exceptions.Timeout:
                     app.logger.warning(f"Chub fetch timed out (sort={sort_by} page={pg})")
-                    nodes = None
+                    result = None
                     timed_out += 1
                 except ChubBlockedError as e:
                     # Chub is refusing us: drop the queued pages instead of sending them too
                     blocked = e
                     executor.shutdown(wait=False, cancel_futures=True)
                     break
+                nodes, count = result if result is not None else (None, None)
+                if pg == 1:
+                    # Unknown count (missing, or page 1 failed): fetch every page as before
+                    pages = PAGES_PER_SORT if count is None else min(PAGES_PER_SORT, math.ceil(count / API_PER_PAGE))
+                    for next_pg in range(2, pages + 1):
+                        submit(sort_by, next_pg)
                 if nodes is None:
                     failed += 1
                     continue
@@ -1671,7 +1691,7 @@ def query_api():
                     else:
                         card_map[fp] = {'node': node, 'found_in': {sort_by}}
 
-        if blocked or failed == len(jobs):
+        if blocked or failed == len(futures):
             # Nothing (usable) came back: report the upstream failure and don't cache it
             if blocked:
                 resp = jsonify({'error': f'Chub is refusing requests right now (HTTP {blocked.status_code}). Try again later.'})
@@ -1770,7 +1790,7 @@ if __name__ == '__main__':
     print("=" * STARTUP_SEPARATOR_WIDTH)
     print("  💎 Chub AI Gems — Showcase Banner + Horizontal Cards")
     print("=" * STARTUP_SEPARATOR_WIDTH)
-    print(f"  Search: {len(SORT_STRATEGIES)} pools × {PAGES_PER_SORT} pages = {total_calls} calls")
+    print(f"  Search: {len(SORT_STRATEGIES)} pools × up to {PAGES_PER_SORT} pages = up to {total_calls} calls")
     print(f"  Showcase: {len(_showcase_topics())} topics × top {SHOWCASE_CARDS_PER_TOPIC} each (cached {SHOWCASE_CACHE_TTL}s)")
     print(f"  Gem = (depth/med + conv/med) × log(favs + 1)")
     if AUTH_ENABLED:
