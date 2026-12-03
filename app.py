@@ -76,6 +76,7 @@ SERVER_GRACEFUL_TIMEOUT_SECONDS = 10
 STARTUP_SEPARATOR_WIDTH = 60
 
 # Browser display settings (injected into the HTML template)
+DEFAULT_MAX_DAYS_AGO = 7  # Search form's Max Days default; blank = any age
 SHOWCASE_INTERVAL_MS = 12000
 RESULT_RENDER_CHUNK = 60
 SCROLL_MARGIN_PX = 1000
@@ -941,7 +942,7 @@ HTML_TEMPLATE = """
                 </div>
                 <div class="w-[80px]" title="Only cards at most this many days old">
                     <label for="max-days" class="block text-[10px] font-semibold text-gray-500 uppercase tracking-wider mb-1">Max Days</label>
-                    <input type="number" id="max-days" min="0" placeholder="any" class="w-full bg-gray-950/80 border border-gray-800 rounded-lg py-1.5 px-2 text-sm text-white placeholder-gray-600 focus:outline-none focus:ring-1 focus:ring-indigo-500">
+                    <input type="number" id="max-days" min="0" placeholder="any" value="{{ DEFAULT_MAX_DAYS_AGO }}" class="w-full bg-gray-950/80 border border-gray-800 rounded-lg py-1.5 px-2 text-sm text-white placeholder-gray-600 focus:outline-none focus:ring-1 focus:ring-indigo-500">
                 </div>
                 <div class="flex items-center gap-2.5">
                     <label class="flex items-center gap-1 text-xs text-gray-400 cursor-pointer">
@@ -1303,7 +1304,7 @@ HTML_TEMPLATE = """
             document.getElementById('min-chats').value = '0';
             document.getElementById('min-msgs').value = '0';
             document.getElementById('min-days').value = '';
-            document.getElementById('max-days').value = '';
+            document.getElementById('max-days').value = {{ DEFAULT_MAX_DAYS_AGO | tojson }};
             document.getElementById('nsfw-checkbox').checked = true;
             doSearch();
             window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1384,6 +1385,7 @@ def home():
     return render_template_string(
         HTML_TEMPLATE,
         CARD_TAG_LIMIT=CARD_TAG_LIMIT,
+        DEFAULT_MAX_DAYS_AGO=DEFAULT_MAX_DAYS_AGO,
         RESULT_RENDER_CHUNK=RESULT_RENDER_CHUNK,
         SCROLL_MARGIN_PX=SCROLL_MARGIN_PX,
         SHINY_CONVERSION_THRESHOLD=SHINY_CONVERSION_THRESHOLD,
