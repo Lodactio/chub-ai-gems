@@ -731,13 +731,12 @@ def topic_key(topic):
     return (topic.get('query', '').lower().strip(), tags, not topic.get('exclusive'),
             topic.get('min_favs', 0), SHOWCASE_MIN_CHATS, SHOWCASE_MIN_MESSAGES, True,
             frozenset(t.lower().strip() for t in topic.get('exclude_tags', []) if t.strip()),
-            setting("MIN_AGE", 7, 0), setting("MAX_AGE", 180))
+            None, None)
 
 
 def discovery_searches():
     """Every landing-page discovery search: the catalog-wide pool, then each topic row."""
-    window = (setting("MIN_AGE", 7, 0), setting("MAX_AGE", 180))
-    return [(DISCOVERY_CATALOG_ROW, ('', '', True, 0, 0, 0, True, frozenset(), *window)),
+    return [(DISCOVERY_CATALOG_ROW, ('', '', True, 0, 0, 0, True, frozenset(), None, None)),
             *((row, topic_key(topic)) for row, topic in topic_rows())]
 
 

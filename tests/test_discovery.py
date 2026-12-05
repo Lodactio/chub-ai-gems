@@ -92,7 +92,9 @@ class CatalogTests(unittest.TestCase):
                 {c["name"] for c in rows[key]["cards"]}
                 <= {c["name"] for c in full["results"]}
             )
-        for row, names in [("gentlemen", ["Gentlemen"]), ("rpg", ["RPG", "Boundary"])]:
+        # Discovery has no age window: very new, very old and undated cards all count.
+        rpg = ["RPG", "Too new", "Too old", "Boundary", "Unknown"]
+        for row, names in [("gentlemen", ["Gentlemen"]), ("rpg", rpg)]:
             cards = self.client.get("/api/catalog?row=" + row).json["results"]
             self.assertCountEqual(names, [c["name"] for c in cards])
         self.assertEqual(self.client.get("/api/catalog?version=gone").status_code, 410)

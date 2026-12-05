@@ -254,12 +254,7 @@ class Catalog:
     def build_rows(self, cards, recorded=None):
         recorded = recorded or {}
         current = {row: fingerprint(key) for row, key in self.searches()}
-        young, old = setting("MIN_AGE", 7, 0), setting("MAX_AGE", 180)
-        normal = [
-            c
-            for c in cards
-            if c["days_old"] is not None and young <= c["days_old"] <= old
-        ]
+        normal = cards
         rows = []
         disabled = tags(os.getenv("GEMS_DISABLED_ROWS", ""))
 
@@ -287,7 +282,7 @@ class Catalog:
             "fresh",
             "Freshly Unearthed",
             "High-scoring cards up to 30 days old",
-            [c for c in normal if c["days_old"] <= 30],
+            [c for c in normal if c["days_old"] is not None and c["days_old"] <= 30],
         )
         add(
             "depth",
@@ -311,7 +306,8 @@ class Catalog:
             [
                 c
                 for c in normal
-                if c["days_old"] >= 30
+                if c["days_old"] is not None
+                and c["days_old"] >= 30
                 and max(c["downloads"], c["chats"]) <= modest
                 and c["engagement"] >= 2
             ],
@@ -377,12 +373,7 @@ class Catalog:
     def home(self, snap):
         bucket = snap["epoch"][1]
         rows = list(snap["rows"].values())
-        normal = [
-            c
-            for c in snap["cards"]
-            if c["days_old"] is not None
-            and setting("MIN_AGE", 7, 0) <= c["days_old"] <= setting("MAX_AGE", 180)
-        ]
+        normal = snap["cards"]
         used = set()
 
         def choose(key, cards, count):
