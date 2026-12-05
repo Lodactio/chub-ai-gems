@@ -326,9 +326,7 @@ async function discover() {
       );
       actions.append(b);
     }
-    // Authors have no full list yet: their tiles open each author's search.
-    if (row.id !== "authors")
-      actions.append(link("See all →", related("row", row.id)));
+    actions.append(link("See all →", related("row", row.id)));
     head.append(label, actions);
     row.cards.forEach((c) => track.append(card(c, false)));
     rail.append(head, track);
@@ -470,9 +468,11 @@ async function results() {
         : "Search results");
   $("stats").textContent =
     total +
-    " cards · " +
+    (params.get("row") === "authors" ? " authors · " : " cards · ") +
     (catalogMode
-      ? "Scores from each card's latest search"
+      ? params.get("row") === "authors"
+        ? "Authors with 4+ catalog cards · Scored against other authors"
+        : "Scores from each card's latest search"
       : data.pool_size_raw +
         " pool entries · " +
         data.pool_size_unique +
