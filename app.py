@@ -14,7 +14,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from flask import Flask, render_template, request, jsonify, Response
 from datetime import datetime, timezone
-from discovery import Catalog, Refresher, matches, public
+from discovery import Catalog, Refresher, conversion_confidence, matches, public
 from search_queue import Busy, Scheduler, UpstreamGate, setting
 
 # ─── Tunable constants ───
@@ -740,8 +740,13 @@ def discovery_searches():
             *((row, topic_key(topic)) for row, topic in topic_rows())]
 
 
+def favorite_confidence(card):
+    """Instant Favorites ranking: conversion lower bound with the scoring prior."""
+    return conversion_confidence(card, C_CONV, PRIOR_CONV)
+
+
 catalog = Catalog(score_catalog, rarity, topic_rows, (SHOWCASE_MIN_CHATS, SHOWCASE_MIN_MESSAGES),
-                  discovery_searches)
+                  discovery_searches, favorite_confidence)
 scheduler = Scheduler(execute)
 gate = UpstreamGate()
 refresher = Refresher(scheduler, catalog, discovery_searches, SEARCH_CACHE_TTL, app.logger)

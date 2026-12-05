@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import math
+import statistics
 import os
 import random
 import sqlite3
@@ -13,6 +15,28 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from search_queue import Busy, setting
+
+
+# z for the 95% lower bound used to rank Instant Favorites.
+CONVERSION_CONFIDENCE_Z = 1.96
+
+
+def conversion_confidence(card, strength=20.0, prior=0.05, z=CONVERSION_CONFIDENCE_Z):
+    """Lower confidence bound on a card's favorite conversion.
+
+    Uses the same prior as smoothed conversion (strength x prior pseudo-favorites)
+    as a Beta posterior and returns mean - z * sd, so a high ratio only ranks
+    well once enough people have seen the card. Exposure is max(chats,
+    downloads, favorites): anyone who favorited a card was exposed to it.
+    """
+    favorites = max(0.0, float(card.get("favorites") or 0))
+    n = max(float(card.get("chats") or 0), float(card.get("downloads") or 0), favorites)
+    a = favorites + strength * prior
+    b = n - favorites + strength * (1 - prior)
+    total = a + b
+    mean = a / total
+    sd = math.sqrt(a * b / (total * total * (total + 1)))
+    return max(0.0, mean - z * sd)
 
 
 def fingerprint(key):
@@ -74,7 +98,7 @@ def public(card):
 
 
 class Catalog:
-    def __init__(self, score, rarity, topics, minima, searches=None):
+    def __init__(self, score, rarity, topics, minima, searches=None, confidence=None):
         self.score, self.rarity, self.topics, self.minima = (
             score,
             rarity,
@@ -83,6 +107,8 @@ class Catalog:
         )
         # Callable returning [(row id, search key)] for search-backed rows.
         self.searches = searches or (lambda: [])
+        # Ranks Instant Favorites; app passes the conversion prior it scores with.
+        self.confidence = confidence or conversion_confidence
         self.path = Path(os.getenv("GEMS_CATALOG_PATH", "data/discovery.sqlite3"))
         self.lock = threading.Lock()
         self.snapshots = {}
@@ -291,12 +317,20 @@ class Catalog:
             normal,
             "smoothed_depth",
         )
+        # Favorites that come with real conversations, ranked by how surely
+        # the card converts: depth at least the catalog median, then the
+        # lower confidence bound on favorite conversion.
+        depth_floor = (
+            statistics.median(c["smoothed_depth"] for c in normal) if normal else 0
+        )
+        for c in normal:
+            c["conversion_confidence"] = self.confidence(c)
         add(
             "conversion",
             "Instant Favorites",
-            "Highest smoothed favorite conversion",
-            normal,
-            "smoothed_conversion",
+            "Reliably favorited, with above-median conversation depth",
+            [c for c in normal if c["smoothed_depth"] >= depth_floor],
+            "conversion_confidence",
         )
         modest = setting("BURIED_AUDIENCE", 500)
         add(
