@@ -323,8 +323,20 @@ async function more() {
       p.set("nsfw", contentParams().get("nsfw"));
       p.set("offset", loaded.length);
       p.set("version", version);
-      const d = await json("/api/catalog?" + p);
-      loaded.push(...d.results);
+      let d;
+      try {
+        d = await json("/api/catalog?" + p);
+      } catch (error) {
+        if (error.status !== 410) throw error;
+        // The snapshot was replaced while scrolling: continue from the
+        // current one, skipping cards already shown.
+        p.delete("version");
+        d = await json("/api/catalog?" + p);
+        version = d.version;
+        total = d.total;
+      }
+      const seen = new Set(loaded.map((c) => c.author_path));
+      loaded.push(...d.results.filter((c) => !seen.has(c.author_path)));
     }
     const start = visible;
     visible = Math.min(loaded.length, visible + 48);
