@@ -182,6 +182,12 @@ main {
 .empty p {
   max-width: 52ch;
 }
+.hero p {
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 .hero .portrait {
   width: min(100%, 260px);
   height: 310px;
@@ -249,44 +255,134 @@ small {
 .track {
   display: grid;
   grid-auto-flow: column;
-  grid-auto-columns: clamp(145px, 16vw, 232px);
-  gap: 0.9rem;
+  grid-auto-columns: clamp(150px, 13vw, 205px);
+  gap: 0.75rem;
   overflow-x: auto;
   overscroll-behavior-x: contain;
   scroll-snap-type: x proximity;
   padding: 0.35rem 0.2rem 0.8rem;
   scrollbar-width: thin;
 }
+/* Rarity foils: each shiny tier tints the whole card so it guides the eye. */
 .card {
-  --foil: #464258;
-  display: block;
+  --foil: #3a3850;
+  --tint: var(--panel);
+  --name: var(--ink);
+  --glow: transparent;
+  position: relative;
+  display: flex;
+  flex-direction: column;
   border: 1px solid var(--foil);
-  border-radius: 13px;
+  border-radius: 12px;
   overflow: hidden;
-  background: var(--panel);
+  background: linear-gradient(135deg, var(--panel), var(--tint) 50%, var(--panel));
   min-width: 0;
   scroll-snap-align: start;
+  transition:
+    transform 0.15s,
+    box-shadow 0.2s,
+    border-color 0.2s;
+}
+.card:hover,
+.card:focus-visible {
+  transform: translateY(-2px);
+  box-shadow: 0 0 26px var(--glow);
 }
 .card[data-rarity="Gold"] {
-  --foil: #ffd166;
+  --foil: #fbbf2499;
+  --tint: #2a2210;
+  --name: #fbbf24;
+  --glow: #fbbf2466;
 }
 .card[data-rarity="Sapphire"] {
-  --foil: #42b5ff;
+  --foil: #818cf8aa;
+  --tint: #181c42;
+  --name: #a5b4fc;
+  --glow: #6366f166;
 }
 .card[data-rarity="Rose"] {
-  --foil: #ff65ad;
+  --foil: #ec4899aa;
+  --tint: #2a1226;
+  --name: #f9a8d4;
+  --glow: #ec489966;
 }
 .card[data-rarity="Prismatic"] {
+  --glow: #fbbf2455;
   border-color: transparent;
   background:
-    linear-gradient(var(--panel), var(--panel)) padding-box,
+    linear-gradient(135deg, #221c14, #181c42 40%, #2a1226 75%, #221c14)
+      padding-box,
     linear-gradient(125deg, #ff8ab9, #ffd166, #42e8ba, #799aff, #ef9cff)
       border-box;
+}
+.card:not([data-rarity="Obsidian"]) .info {
+  background: linear-gradient(
+      135deg,
+      transparent 0%,
+      color-mix(in srgb, var(--name) 9%, transparent) 25%,
+      transparent 50%,
+      color-mix(in srgb, var(--name) 9%, transparent) 75%,
+      transparent 100%
+    )
+    0 0 / 200% 200%;
+  animation: foil 6s ease infinite;
+}
+.card .info strong {
+  color: var(--name);
+}
+.card[data-rarity="Prismatic"] .info strong {
+  background: linear-gradient(90deg, #fbbf24, #a5b4fc, #f9a8d4, #fbbf24) 0 0 /
+    200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: name-shimmer 3s linear infinite;
+}
+.art {
+  position: relative;
+  flex: none;
+}
+.badge {
+  position: absolute;
+  top: 0.35rem;
+  right: 0.35rem;
+  font-size: 1rem;
+  line-height: 1;
+  filter: drop-shadow(0 0 5px var(--glow));
+  animation: pulse 2s ease infinite;
+}
+.gem {
+  position: absolute;
+  left: 0.35rem;
+  bottom: 0.35rem;
+  padding: 0.1rem 0.4rem;
+  border-radius: 0.4rem;
+  border: 1px solid var(--foil);
+  background: #0b0a14d9;
+  color: #ffda87;
+  font-size: 0.74rem;
+  font-weight: 700;
+}
+@keyframes foil {
+  50% {
+    background-position: 100% 100%;
+  }
+}
+@keyframes name-shimmer {
+  to {
+    background-position: 200% 0;
+  }
+}
+@keyframes pulse {
+  50% {
+    transform: scale(1.15);
+    opacity: 0.8;
+  }
 }
 .portrait {
   display: block;
   width: 100%;
-  aspect-ratio: 3/4;
+  aspect-ratio: 4/5;
   object-fit: cover;
   background: radial-gradient(at 80% 15%, #5b4c77, transparent 70%), #211d36;
 }
@@ -297,40 +393,67 @@ small {
   color: #d5baff;
 }
 .info {
-  padding: 0.8rem;
+  flex: 1;
+  padding: 0.55rem 0.6rem 0.6rem;
   overflow-wrap: anywhere;
 }
 .info strong {
   font:
-    600 1.1rem/1.18 Georgia,
+    600 1rem/1.18 Georgia,
     serif;
-  display: block;
-  margin: 0.28rem 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin: 0.1rem 0 0.15rem;
 }
 .info .metrics {
-  font-size: 0.75rem;
-  gap: 0.5rem;
-  margin: 0.55rem 0 0;
+  font-size: 0.74rem;
+  gap: 0.15rem 0.5rem;
+  margin: 0.3rem 0 0;
+}
+.info .metrics .depth {
+  color: #a5b4fc;
+}
+.info .metrics .conv {
+  color: #f9a8d4;
+}
+.stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.1rem 0.5rem;
+  margin-top: 0.2rem;
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+.stats .fav {
+  color: #fb7185;
 }
 .by {
-  font-size: 0.8rem;
+  font-size: 0.76rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .info p {
-  font-size: 0.88rem;
+  font-size: 0.85rem;
+  margin: 0.35rem 0;
 }
 .tokens {
-  font-size: 0.75rem;
+  font-size: 0.7rem;
   color: #c7b9ea;
+  gap: 0.3rem;
+  margin-top: 0.4rem;
 }
 .tokens span {
-  padding: 0.15rem 0.4rem;
+  padding: 0.1rem 0.35rem;
   background: #252438;
   border-radius: 0.3rem;
 }
 #grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(235px, 100%), 1fr));
-  gap: 1rem;
+  grid-template-columns: repeat(auto-fill, minmax(min(190px, 100%), 1fr));
+  gap: 0.8rem;
 }
 .research {
   grid-template-columns: repeat(
@@ -342,8 +465,12 @@ small {
   display: grid;
   grid-template-columns: minmax(90px, 32%) 1fr;
 }
+.research .art,
 .research .portrait {
   height: 100%;
+}
+.research .portrait {
+  aspect-ratio: auto;
   min-height: 160px;
 }
 .research .info {
@@ -445,21 +572,52 @@ footer {
     padding: 0.45rem 0.55rem;
   }
   .hero {
-    grid-template-columns: minmax(0, 1fr) minmax(84px, 32%);
-    gap: 0.65rem;
-    min-height: 265px;
-    padding: 1rem;
+    grid-template-columns: minmax(0, 1fr) 96px;
+    gap: 0.75rem;
+    min-height: 0;
+    padding: 0.9rem;
+    margin: 0.8rem 0;
+    border-radius: 16px;
   }
   .hero .portrait {
     height: auto;
-    max-height: 230px;
+    max-height: 128px;
+    align-self: start;
   }
   .hero h1 {
-    font-size: clamp(1.9rem, 8vw, 3rem);
+    font-size: clamp(1.4rem, 6.5vw, 2rem);
     overflow-wrap: anywhere;
+    margin: 0.3rem 0;
   }
   .hero p {
-    font-size: 0.88rem;
+    font-size: 0.82rem;
+    margin: 0.4rem 0;
+    -webkit-line-clamp: 3;
+  }
+  .hero .metrics {
+    margin: 0.4rem 0;
+  }
+  .hero .note {
+    display: none;
+  }
+  /* Text flows beside the portrait; the buttons take the full width below. */
+  .hero {
+    align-items: start;
+    row-gap: 0;
+  }
+  .hero > div {
+    display: contents;
+  }
+  .hero > div > * {
+    grid-column: 1;
+  }
+  .hero > .portrait {
+    grid-column: 2;
+    grid-row: 1 / span 5;
+  }
+  .hero .actions {
+    grid-column: 1 / -1;
+    margin-top: 0.6rem;
   }
   .hero .metrics {
     gap: 0.45rem;
@@ -471,12 +629,37 @@ footer {
     font-size: 0.84rem;
   }
   .track {
-    grid-auto-columns: clamp(145px, 43vw, 225px);
-    gap: 0.65rem;
+    grid-auto-columns: clamp(124px, 36vw, 170px);
+    gap: 0.55rem;
   }
+  .rail {
+    margin: 1.2rem 0;
+  }
+  .rail .tokens {
+    display: none;
+  }
+  .rail .info strong {
+    font-size: 0.9rem;
+  }
+  /* Phone results: one compact horizontal card per line. */
   #grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 0.65rem;
+    grid-template-columns: 1fr;
+    gap: 0.5rem;
+  }
+  #grid .card {
+    display: grid;
+    grid-template-columns: 104px minmax(0, 1fr);
+    min-height: 136px;
+  }
+  #grid .art,
+  #grid .portrait {
+    height: 100%;
+  }
+  #grid .portrait {
+    aspect-ratio: auto;
+  }
+  #grid .info strong {
+    font-size: 0.98rem;
   }
   .research {
     grid-template-columns: 1fr !important;
@@ -501,7 +684,7 @@ footer {
     white-space: nowrap;
   }
   .info {
-    padding: 0.58rem;
+    padding: 0.45rem 0.5rem 0.5rem;
   }
   dialog {
     margin: auto 0 0;
@@ -515,6 +698,8 @@ footer {
 @media (prefers-reduced-motion: reduce) {
   * {
     scroll-behavior: auto !important;
+    animation: none !important;
+    transition: none !important;
   }
 }
 .tag-toggle {
