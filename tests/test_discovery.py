@@ -45,6 +45,7 @@ class CatalogTests(unittest.TestCase):
             app.topic_rows,
             (5, 20),
             app.discovery_searches,
+            app.favorite_confidence,
         )
         self.cat.path = Path(temp.name) / "catalog.db"
         patcher = patch.object(app, "catalog", self.cat)
@@ -153,6 +154,41 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(rpg[0]["norm_depth"], 3)
         crown = self.client.get("/api/catalog?row=crown").json["results"]
         self.assertEqual([c["gem_score"] for c in crown], [9.0, 5.0])
+
+    def test_instant_favorites_needs_depth_and_confidence(self):
+        def fixture(name, **counts):
+            return globals()["fixture"](
+                name,
+                smoothed_depth=app.calculate_smoothed_depth(
+                    counts["messages"], counts["chats"]
+                ),
+                smoothed_conversion=app.calculate_smoothed_conversion(
+                    counts["favorites"], counts["chats"], counts["downloads"]
+                ),
+                **counts,
+            )
+
+        cards = [
+            # 7 favorites from 10 chats: a higher ratio than Proven, tiny sample.
+            fixture("Small", favorites=7, chats=10, downloads=10, messages=1200),
+            # 60% of a much larger audience: surely converts.
+            fixture("Proven", favorites=300, chats=500, downloads=400, messages=20000),
+            # Favorited on sight but barely talked to.
+            fixture("Shallow", favorites=400, chats=500, downloads=500, messages=600),
+            fixture("Filler", favorites=5, chats=100, downloads=100, messages=3000),
+        ]
+        self.cat.ingest(cards, time.time())
+        names = [
+            c["name"]
+            for c in self.client.get("/api/catalog?row=conversion").json["results"]
+        ]
+        self.assertEqual(names[:2], ["Proven", "Small"])
+        self.assertNotIn("Shallow", names)
+        self.assertEqual(app.conversion_confidence(dict(chats=0, downloads=0)), 0)
+        # Favorited by everyone who saw it, but only 13 people: not a sure thing.
+        tiny = app.favorite_confidence(dict(favorites=13, chats=7, downloads=13))
+        proven = app.favorite_confidence(dict(favorites=300, chats=500, downloads=400))
+        self.assertLess(tiny, proven)
 
     def test_search_requests_newest_first_and_distinct_pools(self):
         self.assertNotIn("n_favorites", app.SORT_STRATEGIES)
