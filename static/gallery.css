@@ -167,8 +167,75 @@ main {
   content: "";
   position: absolute;
   inset: 0;
-  background: linear-gradient(95deg, #100c1af7, #181122dc 44%, #1810236b);
+  background: linear-gradient(
+    95deg,
+    #100c1af7,
+    color-mix(in srgb, var(--tint, #181122) 86%, transparent) 44%,
+    #1810236b
+  );
   z-index: -1;
+}
+/* The featured gem wears its rarity: foil border, tint, glow and name colour. */
+.hero[data-rarity] {
+  border-color: var(--foil, #4b425d);
+  box-shadow: 0 0 34px var(--glow, transparent);
+}
+.hero[data-rarity="Obsidian"] {
+  --foil: #4b425d;
+}
+.hero h1 {
+  color: var(--name, var(--ink));
+}
+.hero .rarity {
+  color: var(--name, var(--accent));
+}
+.hero[data-rarity="Prismatic"] {
+  border-color: transparent;
+}
+.hero[data-rarity="Prismatic"]:after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 2px;
+  background: linear-gradient(125deg, #ff8ab9, #ffd166, #42e8ba, #799aff, #ef9cff);
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+}
+.hero .stats {
+  font-size: 0.82rem;
+  margin: -0.3rem 0 0.6rem;
+}
+.hero .art {
+  justify-self: center;
+}
+.hero .art .badge {
+  font-size: 1.5rem;
+  top: 0.6rem;
+  right: 0.6rem;
+}
+.dots {
+  display: flex;
+  gap: 0.45rem;
+  align-items: center;
+  margin-left: 0.4rem;
+}
+.dot {
+  width: 0.6rem;
+  height: 0.6rem;
+  min-height: 0 !important;
+  padding: 0 !important;
+  border-radius: 50%;
+  border: 1px solid var(--foil, var(--line));
+  background: color-mix(in srgb, var(--name, #8a84a8) 35%, transparent);
+}
+.dot[aria-current] {
+  background: var(--name, var(--accent));
+  transform: scale(1.3);
 }
 .hero h1,
 .empty h1 {
@@ -190,12 +257,12 @@ main {
 }
 .hero .portrait {
   width: min(100%, 260px);
-  height: 310px;
-  justify-self: center;
+  height: auto;
+  aspect-ratio: 3/4;
   margin: 0;
-  object-fit: contain;
+  object-fit: cover;
   background: #15121c80;
-  border: 1px solid #ffffff48;
+  border: 1px solid var(--foil, #ffffff48);
   border-radius: 15px;
 }
 .empty {
@@ -288,26 +355,31 @@ small {
   transform: translateY(-2px);
   box-shadow: 0 0 26px var(--glow);
 }
-.card[data-rarity="Gold"] {
+[data-rarity="Gold"] {
   --foil: #fbbf2499;
   --tint: #2a2210;
   --name: #fbbf24;
   --glow: #fbbf2466;
 }
-.card[data-rarity="Sapphire"] {
+[data-rarity="Sapphire"] {
   --foil: #818cf8aa;
   --tint: #181c42;
   --name: #a5b4fc;
   --glow: #6366f166;
 }
-.card[data-rarity="Rose"] {
+[data-rarity="Rose"] {
   --foil: #ec4899aa;
   --tint: #2a1226;
   --name: #f9a8d4;
   --glow: #ec489966;
 }
-.card[data-rarity="Prismatic"] {
+[data-rarity="Prismatic"] {
+  --foil: #fbbf24aa;
+  --tint: #1e1a3a;
+  --name: #fbbf24;
   --glow: #fbbf2455;
+}
+.card[data-rarity="Prismatic"] {
   border-color: transparent;
   background:
     linear-gradient(135deg, #221c14, #181c42 40%, #2a1226 75%, #221c14)
@@ -330,7 +402,9 @@ small {
 .card .info strong {
   color: var(--name);
 }
-.card[data-rarity="Prismatic"] .info strong {
+.card[data-rarity="Prismatic"] .info strong,
+.hero[data-rarity="Prismatic"] h1,
+.hero[data-rarity="Prismatic"] .rarity {
   background: linear-gradient(90deg, #fbbf24, #a5b4fc, #f9a8d4, #fbbf24) 0 0 /
     200% 100%;
   -webkit-background-clip: text;
@@ -572,17 +646,21 @@ footer {
     padding: 0.45rem 0.55rem;
   }
   .hero {
-    grid-template-columns: minmax(0, 1fr) 96px;
-    gap: 0.75rem;
+    grid-template-columns: minmax(0, 1fr) 108px;
+    column-gap: 0.8rem;
     min-height: 0;
     padding: 0.9rem;
     margin: 0.8rem 0;
     border-radius: 16px;
   }
   .hero .portrait {
-    height: auto;
-    max-height: 128px;
-    align-self: start;
+    width: 108px;
+    border-radius: 11px;
+  }
+  .hero .art .badge {
+    font-size: 1.1rem;
+    top: 0.35rem;
+    right: 0.35rem;
   }
   .hero h1 {
     font-size: clamp(1.4rem, 6.5vw, 2rem);
@@ -605,19 +683,42 @@ footer {
     align-items: start;
     row-gap: 0;
   }
-  .hero > div {
+  .hero > .copy {
     display: contents;
   }
-  .hero > div > * {
+  .hero > .copy > * {
     grid-column: 1;
   }
-  .hero > .portrait {
+  .hero > .art {
     grid-column: 2;
-    grid-row: 1 / span 5;
+    grid-row: 1 / span 4;
+    align-self: start;
+  }
+  /* Scores and counts run full width under the portrait. */
+  .hero .metrics,
+  .hero .stats {
+    grid-column: 1 / -1;
+  }
+  .hero .metrics {
+    margin: 0.55rem 0 0.25rem;
+  }
+  .hero .stats {
+    margin: 0;
   }
   .hero .actions {
     grid-column: 1 / -1;
-    margin-top: 0.6rem;
+    margin-top: 0.7rem;
+    flex-wrap: wrap;
+  }
+  .hero .actions .action,
+  .hero .actions .next {
+    flex: 1;
+    text-align: center;
+  }
+  .hero .dots {
+    flex-basis: 100%;
+    justify-content: center;
+    margin: 0.35rem 0 0;
   }
   .hero .metrics {
     gap: 0.45rem;
