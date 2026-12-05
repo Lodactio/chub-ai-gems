@@ -26,11 +26,11 @@ def conversion_confidence(card, strength=20.0, prior=0.05, z=CONVERSION_CONFIDEN
 
     Uses the same prior as smoothed conversion (strength x prior pseudo-favorites)
     as a Beta posterior and returns mean - z * sd, so a high ratio only ranks
-    well once enough people have seen the card. Exposure is max(chats,
-    downloads, favorites): anyone who favorited a card was exposed to it.
+    well once enough people have seen the card. Exposure is chats + downloads,
+    and at least favorites: anyone who favorited a card was exposed to it.
     """
     favorites = max(0.0, float(card.get("favorites") or 0))
-    n = max(float(card.get("chats") or 0), float(card.get("downloads") or 0), favorites)
+    n = max(float(card.get("chats") or 0) + float(card.get("downloads") or 0), favorites)
     a = favorites + strength * prior
     b = n - favorites + strength * (1 - prior)
     total = a + b

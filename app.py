@@ -223,14 +223,15 @@ def calculate_smoothed_depth(n_messages, n_chats):
 
 
 def calculate_smoothed_conversion(favorites, n_chats, downloads):
-    """Conversion = favorites / exposure, where exposure = max(chats, downloads).
+    """Conversion = favorites / exposure, where exposure = chats + downloads.
 
-    A card downloaded far more than it is chatted with should not look like a runaway hit.
+    Every chat and every download is a chance to favorite, so both count; a card
+    downloaded far more than it is chatted with does not look like a runaway hit.
     """
     favorites = float(favorites or 0)
     n_chats = float(n_chats or 0)
     downloads = float(downloads or 0)
-    denominator = max(n_chats, downloads)
+    denominator = n_chats + downloads
     return (favorites + C_CONV * PRIOR_CONV) / (denominator + C_CONV)
 
 
