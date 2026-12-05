@@ -50,7 +50,18 @@ def run(directory, capture):
             smoothed_conversion=0.45 / (1 + i * 0.04),
         )
         cards.append(card)
-    app.catalog.ingest(cards, time.time())
+    # Drive the actual six-pool scheduler without contacting Chub.
+    archive = fixture("From the full search", 900)
+    nodes = [dict(id=c["id"], name=c["name"], fullPath=c["author_path"],
+                  n_favorites=c["favorites"], nChats=c["chats"], nMessages=c["messages"],
+                  starCount=c["downloads"], createdAt=c["created_at"], topics=c["topics"],
+                  avatar_url=c.get("avatar_url",""), tagline=c.get("tagline",""))
+             for c in [*cards,archive]]
+    from unittest.mock import patch
+    mock_pages = patch.object(app,"fetch_chub_page",return_value=nodes)
+    fetch_page=mock_pages.start()
+    app._rate_limits.clear()
+
 
     @app.app.get("/art/<name>")
     def artwork(name):
@@ -61,6 +72,12 @@ def run(directory, capture):
         browser = p.chromium.launch(
             executable_path=os.getenv("CHROMIUM_PATH"), args=["--no-sandbox"]
         )
+        empty = browser.new_page()
+        empty.goto(origin)
+        expect(empty.get_by_role("link", name="RPG →")).to_be_visible()
+        assert fetch_page.call_count == 0
+        empty.close()
+        app.catalog.ingest(cards,time.time())
         for width in [360, 390, 412, 768, 1024, 1440, 1920]:
             page = browser.new_page(
                 viewport=dict(width=width, height=850 if width < 700 else 960),
@@ -84,12 +101,14 @@ def run(directory, capture):
             fits()
             shot("home")
             old = page.locator(".hero h1").inner_text()
-            page.get_by_text("Next gem").click()
+            page.locator(".mini-cover[aria-pressed=false]").first.click()
             assert old != page.locator(".hero h1").inner_text()
             page.locator(".rail").filter(
                 has=page.get_by_role("heading", name="Crown Jewels")
-            ).get_by_text("See all").click()
+            ).get_by_role("link", name="Search Chub for Crown Jewels").click()
             expect(page.locator("#grid .card").first).to_be_visible()
+            assert "min_days_ago=7" in page.url and "source=catalog" not in page.url
+            expect(page.locator("#stats")).to_contain_text("71 cards")
             fits()
             shot("gallery")
             page.get_by_role("button", name="Research", exact=True).click()
@@ -105,8 +124,9 @@ def run(directory, capture):
             expect(page.get_by_text("No matching cards.", exact=False)).to_be_visible()
             page.go_back()
             expect(page.locator("#grid .card").first).to_be_visible()
-            page.locator("#more").click()
-            expect(page.locator("#grid .card")).to_have_count(70)
+            if page.locator("#more").is_visible():
+                page.locator("#more").click()
+            expect(page.locator("#grid .card")).to_have_count(71)
             assert (
                 len(
                     set(
@@ -115,11 +135,14 @@ def run(directory, capture):
                         )
                     )
                 )
-                == 70
+                == 71
             )
             print(width, "passed", flush=True)
             page.close()
+            app._rate_limits.clear()
         assert not errors, errors
+    assert {call.args[2] for call in fetch_page.call_args_list} == set(app.SORT_STRATEGIES)
+    mock_pages.stop()
     server.shutdown()
 
 
