@@ -64,7 +64,7 @@ class CatalogTests(unittest.TestCase):
         ]
         data += [
             fixture("Too new", 6),
-            fixture("Too old", 181),
+            fixture("Archive", 3650),
             fixture("Boundary", 180),
             fixture("Unknown", created_at="bad"),
             fixture("Missing male", topics=["fempov", "human"]),
@@ -85,10 +85,26 @@ class CatalogTests(unittest.TestCase):
                 {c["name"] for c in rows[key]["cards"]}
                 <= {c["name"] for c in full["results"]}
             )
-        for row, names in [("gentlemen", ["Gentlemen"]), ("rpg", ["RPG", "Boundary"])]:
+        for row, names in [("gentlemen", ["Gentlemen"]), ("rpg", ["RPG", "Boundary", "Archive"])]:
             cards = self.client.get("/api/catalog?row=" + row).json["results"]
             self.assertCountEqual(names, [c["name"] for c in cards])
         self.assertEqual(self.client.get("/api/catalog?version=gone").status_code, 410)
+
+    def test_age_windows_and_full_search_links(self):
+        with patch.dict(os.environ, {"GEMS_OPTIONAL_ROWS":"experimental,hall"}):
+            self.cat.ingest([fixture("Ancient",3650),fixture("New",2),fixture("Recent",30)],time.time())
+            home=self.client.get("/api/discovery").json
+        self.assertEqual({c["name"] for c in home["heroes"]},{"Ancient","Recent"})
+        rows={r["id"]:r for r in home["rows"]}
+        self.assertNotIn("max_days_ago",rows["crown"]["search"])
+        self.assertEqual(rows["crown"]["search"]["min_days_ago"],7)
+        self.assertEqual(rows["fresh"]["search"]["max_days_ago"],30)
+        self.assertEqual(rows["experimental"]["search"]["min_days_ago"],0)
+        self.assertIsNone(rows["hall"]["search"]["min_days_ago"])
+        menu={r["title"]:r["search"] for r in home["browse"]}
+        self.assertEqual(menu["Gentlemen"]["inclusive_or"],"false")
+        self.assertIn("anypov",menu["Gentlemen"]["exclude_tags"])
+        self.assertEqual(menu["RPG"]["min_favs"],15)
 
     def test_window_rollover(self):
         for month, day, label in [

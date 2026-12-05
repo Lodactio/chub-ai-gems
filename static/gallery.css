@@ -529,3 +529,41 @@ footer {
     flex-wrap: wrap;
   }
 }
+
+/* A cover spread with a selectable strip of the other featured portraits. */
+.hero.exhibition {
+  display:grid; grid-template-columns:minmax(180px,.8fr) minmax(0,1fr) minmax(210px,.68fr);
+  gap:clamp(20px,3vw,52px); padding:clamp(18px,2.5vw,40px);
+  border-radius:12px; border-color:#766781; min-height:0;
+}
+.exhibition:before {background:linear-gradient(90deg,#11101e55,#141022ec 51%,#10101cef)}
+.exhibition .cover-art {display:block;justify-self:stretch;min-width:0;overflow:hidden;border-radius:7px;background:#191526}
+.exhibition .cover-art .portrait {display:block;width:100%;height:clamp(255px,25vw,365px);border:0;border-radius:0;object-fit:contain}
+.cover-copy {min-width:0;overflow-wrap:anywhere}
+.exhibition h1 {font-size:clamp(2.4rem,4.9vw,5rem);line-height:.99}
+.exhibition .by {font-size:1rem}
+.exhibition .cover-copy .action {display:inline-block;margin-top:.45rem}
+.contact-sheet {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.5rem;align-content:center}
+.mini-cover {display:block;padding:0;position:relative;min-width:0;border:1px solid #857e91;border-radius:5px;overflow:hidden}
+.exhibition .mini-cover .portrait {display:block;width:100%;height:auto;aspect-ratio:3/4;object-fit:cover;border:0;border-radius:0}
+.mini-cover span:not(.placeholder) {position:absolute;inset:auto 0 0;padding:.8rem .25rem .2rem;background:linear-gradient(transparent,#0a0914eb);font-size:.68rem;line-height:1.2;color:white;overflow-wrap:anywhere}
+.mini-cover[aria-pressed=true] {outline:2px solid #d7bcff;outline-offset:1px}
+.rail .row-search,.starter-collections a {border:1px solid #665475;border-radius:.55rem;padding:.55rem .8rem;background:#251e32;color:#eee4ff}
+.rail .heading .actions {margin:0}
+.starter-collections {display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:.6rem;margin:1rem 0}
+.starter-collections a:hover,.row-search:hover {background:#382c4c}
+@media(max-width:850px){
+  .hero.exhibition {grid-template-columns:minmax(0,.9fr) minmax(0,1fr);gap:1rem}
+  .exhibition .contact-sheet {grid-column:1/-1;display:flex;gap:.55rem}
+  .exhibition .mini-cover {width:clamp(44px,12vw,82px)}
+  .exhibition .mini-cover .portrait {aspect-ratio:1}
+  .exhibition .mini-cover span:not(.placeholder){display:none}
+}
+@media(max-width:600px){
+  .hero.exhibition {padding:.85rem;gap:.7rem}
+  .exhibition .cover-art .portrait {height:clamp(195px,55vw,280px)}
+  .exhibition h1 {font-size:clamp(1.65rem,7vw,2.75rem)}
+  .exhibition .cover-copy p {margin:.45rem 0}
+  .exhibition .metrics {font-size:.76rem}
+  .rail .heading .row-search{font-size:.78rem}
+}

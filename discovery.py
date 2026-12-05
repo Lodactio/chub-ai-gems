@@ -189,16 +189,12 @@ class Catalog:
             return snap
 
     def build_rows(self, cards):
-        young, old = setting("MIN_AGE", 7, 0), setting("MAX_AGE", 180)
-        normal = [
-            c
-            for c in cards
-            if c["days_old"] is not None and young <= c["days_old"] <= old
-        ]
+        young = setting("MIN_AGE", 7, 0)
+        normal = [c for c in cards if c["days_old"] is not None and c["days_old"] >= young]
         rows = []
         disabled = tags(os.getenv("GEMS_DISABLED_ROWS", ""))
 
-        def add(key, title, reason, members, order="gem_score", seasonal=False):
+        def add(key, title, reason, members, order="gem_score", seasonal=False, search=None):
             if key not in disabled:
                 rows.append(
                     dict(
@@ -207,6 +203,9 @@ class Catalog:
                         reason=reason,
                         sort=order,
                         seasonal=seasonal,
+                        search={"min_days_ago": young, "sort": {
+                            "smoothed_depth": "depth", "smoothed_conversion": "conversion"
+                        }.get(order, order), **(search or {})},
                         cards=sorted(members, key=lambda c: -c[order]),
                     )
                 )
@@ -217,12 +216,14 @@ class Catalog:
             "Rainbow Rares",
             "Two or more shiny signals",
             [c for c in normal if c["rarity"] == "Prismatic"],
+            search={"rarity": "Prismatic"},
         )
         add(
             "fresh",
             "Freshly Unearthed",
             "High-scoring cards up to 30 days old",
-            [c for c in normal if c["days_old"] <= 30],
+            [c for c in cards if c["days_old"] is not None and 7 <= c["days_old"] <= 30],
+            search={"min_days_ago":7,"max_days_ago":30},
         )
         add(
             "depth",
@@ -245,11 +246,12 @@ class Catalog:
             "High-scoring cards with a modest audience",
             [
                 c
-                for c in normal
-                if c["days_old"] >= 30
+                for c in cards
+                if c["days_old"] is not None and 30 <= c["days_old"] <= 180
                 and max(c["downloads"], c["chats"]) <= modest
                 and c["engagement"] >= 2
             ],
+            search={"min_days_ago":30,"max_days_ago":180,"max_audience":modest,"min_engagement":2},
         )
         optional = tags(os.getenv("GEMS_OPTIONAL_ROWS", ""))
         if "experimental" in optional:
@@ -262,9 +264,10 @@ class Catalog:
                     for c in cards
                     if c["days_old"] is not None and 0 <= c["days_old"] <= 7
                 ],
+                search={"min_days_ago":0,"max_days_ago":7},
             )
         if "hall" in optional:
-            add("hall", "Hall of Fame", "Highest scores across all ages", cards)
+            add("hall", "Hall of Fame", "Highest scores across all ages", cards, search={"min_days_ago":None})
         for key, topic in self.topics():
             q = topic.get("query", "")
             params = (
@@ -284,6 +287,10 @@ class Catalog:
                 topic["tags"].replace(",", " · "),
                 [c for c in normal if not c.get("is_fork") and matches(c, params)],
                 seasonal=key == "seasonal",
+                search={"query":q,"topics":topic.get("tags",""),"min_favs":topic["min_favs"],
+                        "min_chats":self.minima[0],"min_msgs":self.minima[1],
+                        "inclusive_or":"false" if topic.get("exclusive") else "true",
+                        "exclude_tags":",".join(topic.get("exclude_tags",[])), "forks":"exclude"},
             )
         return rows
 
@@ -294,7 +301,7 @@ class Catalog:
             c
             for c in snap["cards"]
             if c["days_old"] is not None
-            and setting("MIN_AGE", 7, 0) <= c["days_old"] <= setting("MAX_AGE", 180)
+            and setting("MIN_AGE", 7, 0) <= c["days_old"]
         ]
         used = set()
 
@@ -309,7 +316,18 @@ class Catalog:
             if leader is not None:
                 candidates.remove(leader)
                 candidates.insert(0, leader)
-            picks = candidates[:count]
+            picks = []
+            images = set()
+            for card in candidates:
+                image = card.get("avatar_url")
+                if image and image not in images:
+                    picks.append(card)
+                    images.add(image)
+                if len(picks) == count:
+                    break
+            picked_paths = {c["author_path"] for c in picks}
+            picks.extend(c for c in candidates if c["author_path"] not in picked_paths)
+            picks = picks[:count]
             used.update(c["author_path"] for c in picks)
             return [public(c) for c in picks]
 
@@ -327,5 +345,7 @@ class Catalog:
             version=snap["version"],
             heroes=heroes,
             rows=previews,
+            browse=[{"title":r["title"], "search":r["search"]} for r in rows
+                    if r["search"].get("topics")],
             tags=[t for t, _ in cloud.most_common(32)],
         )

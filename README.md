@@ -85,7 +85,7 @@ python app.py
 Min/Max Days filter on card **creation date** and are applied server-side by the Chub API, so the whole discovery pool respects the range. Combine both for a window (e.g. Min 30 + Max 90 = cards created 1–3 months ago). Each card shows its age (🗓️) in the stats row.
 
 - Click the **💎 Chub AI Gems** title to reset to defaults
-- Choose **See all** on a discovery row to browse its full catalog ranking
+- Choose **Search Chub →** on a row to run its filters across all six search pools. Fresh cache hits remain instant. Signal rows apply their rarity or audience criteria to the resulting search scores.
 - Choose a **tag** beneath the hero to browse matching catalog cards
 - Set all minimums to **0** for hidden gems discovery mode
 
@@ -116,7 +116,7 @@ SQLite initializes the schema on first read or write. Mount the directory contai
 |---|---:|---|
 | GEMS_CATALOG_PATH | data/discovery.sqlite3 | SQLite file |
 | GEMS_RETENTION_DAYS | 365 | Retention since last observation |
-| GEMS_MIN_AGE / GEMS_MAX_AGE | 7 / 180 | Discovery age bounds |
+| GEMS_MIN_AGE | 7 | Minimum creation age for the hero and ordinary collections, with no maximum. Freshly Unearthed uses 7–30 days, Buried Treasure 30–180, Experimental Gems 0–7 and Hall of Fame all ages. |
 | GEMS_ROTATION_SECONDS | 21600 | Stable preview rotation interval |
 | GEMS_BURIED_AUDIENCE | 500 | Maximum chats or downloads for Buried Treasure |
 | GEMS_OPTIONAL_ROWS | empty | Comma-separated experimental,hall |

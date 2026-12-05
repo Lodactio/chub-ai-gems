@@ -130,44 +130,50 @@ function related(key, value) {
   if (version) p.set("version", version);
   return searchURL(p);
 }
+function broadSearch(search) {
+  const p = contentParams();
+  for (const [key,value] of Object.entries(search)) {
+    if(value !== null && value !== "") p.set(key,value);
+  }
+  return searchURL(p);
+}
+
 function feature(heroes) {
   const panel = $("feature");
   panel.replaceChildren();
   if (!heroes.length) {
     const box = el("div", undefined, "empty");
-    box.append(
-      el("h1", "Discover character gems"),
-      el(
-        "p",
-        "No featured cards in this age window yet. Each completed search adds cards to the catalog.",
-      ),
-      button("Search Chub", () => form.requestSubmit(), "primary"),
-    );
+    box.append(el("h1", "Explore character cards"), el("p",
+      "Choose a collection below to search Chub. Your finds fill the gallery."),
+      link("Search all Chub →",broadSearch({}),"action primary"));
     panel.append(box);
     return;
   }
-  const c = heroes[heroIndex],
-    hero = el("article", undefined, "hero"),
-    body = el("div");
-  body.append(
-    el("small", "Featured gem · " + c.rarity),
-    el("h1", c.name),
-    el("div", "by " + c.author, "by"),
-    el("p", c.tagline),
-    metrics(c),
-    el("small", "Selected from the highest catalog scores"),
-  );
-  const actions = el("div", undefined, "actions");
-  actions.append(link("Open on Chub ↗", chub(c), "action primary"));
-  if (heroes.length > 1)
-    actions.append(
-      button("Next gem →", () => {
-        heroIndex = (heroIndex + 1) % heroes.length;
-        feature(heroes);
-      }),
-    );
-  body.append(actions);
-  hero.append(art(c, "backdrop"), body, art(c));
+
+  const c = heroes[heroIndex];
+  const hero = el("article", undefined, "hero exhibition");
+  const portrait = link("", chub(c), "cover-art");
+  portrait.setAttribute("aria-label","Open " + c.name + " on Chub");
+  portrait.append(art(c));
+  const copy = el("div", undefined, "cover-copy");
+  copy.append(el("small", "Featured gem · " + c.rarity), el("h1", c.name),
+    el("div", "by " + c.author,"by"), el("p", c.tagline), metrics(c),
+    link("Open on Chub ↗", chub(c), "action primary"));
+  const picks = el("div",undefined,"contact-sheet");
+  for (let i=0; i<heroes.length; i++) {
+    const item=heroes[i];
+    const pick=button("",()=>{
+      heroIndex=i;
+      feature(heroes);
+      $("feature").querySelector('[aria-pressed="true"]').focus({preventScroll:true});
+    },"mini-cover");
+    pick.setAttribute("aria-label","Feature " + item.name);
+    pick.setAttribute("aria-pressed",String(i===heroIndex));
+    pick.append(art(item),el("span",item.name));
+    picks.append(pick);
+  }
+  hero.append(art(c,"backdrop"),portrait,copy);
+  if (heroes.length>1) hero.append(picks);
   panel.append(hero);
 }
 async function json(url, opts) {
@@ -184,6 +190,12 @@ async function discover() {
   const d = await json("/api/discovery?" + contentParams());
   version = d.version;
   feature(d.heroes);
+  if (!d.heroes.length && d.browse.length) {
+    const shelf = el("nav",undefined,"starter-collections");
+    shelf.setAttribute("aria-label","Browse collections");
+    d.browse.forEach(r=>shelf.append(link(r.title+" →",broadSearch(r.search))));
+    $("feature").append(shelf);
+  }
   for (const t of d.tags)
     $("tags").append(link(t, related("topics", t), "tag"));
   if (d.tags.length > 5) {
@@ -206,22 +218,9 @@ async function discover() {
     label.append(el("h2", row.title), el("p", row.reason));
     const track = el("div", undefined, "track"),
       actions = el("div", undefined, "actions");
-    for (const [text, dir] of [
-      ["‹", -1],
-      ["›", 1],
-    ]) {
-      const b = button(
-        text,
-        () => track.scrollBy({ left: dir * track.clientWidth * 0.8 }),
-        "scroll",
-      );
-      b.setAttribute(
-        "aria-label",
-        "Scroll " + row.title + (dir > 0 ? " right" : " left"),
-      );
-      actions.append(b);
-    }
-    actions.append(link("See all →", related("row", row.id)));
+    const explore = link("Search Chub →", broadSearch(row.search), "row-search");
+    explore.setAttribute("aria-label","Search Chub for " + row.title);
+    actions.append(explore);
     head.append(label, actions);
     row.cards.forEach((c) => track.append(card(c, false)));
     rail.append(head, track);
@@ -336,8 +335,12 @@ async function results() {
     }
   }
   version = data.version;
-  loaded = data.results;
-  total = data.total;
+  loaded = catalogMode ? data.results : data.results.filter(c =>
+    (!params.has("rarity") || c.rarity === params.get("rarity")) &&
+    (params.get("forks") !== "exclude" || !c.is_fork) &&
+    (!params.has("max_audience") || Math.max(c.chats,c.downloads) <= Number(params.get("max_audience"))) &&
+    (!params.has("min_engagement") || c.engagement >= Number(params.get("min_engagement"))));
+  total = catalogMode ? data.total : loaded.length;
   visible = Math.min(48, loaded.length);
   $("source").textContent = catalogMode
     ? "Discovery catalog"
@@ -420,6 +423,10 @@ advanced.onsubmit = (e) => {
   else navigate(p);
 };
 const labelFor = {
+  max_audience: "Audience ≤ ",
+  min_engagement: "Engagement ≥ ",
+  forks: "Forks · ",
+  rarity: "Rarity · ",
   min_favs: "Favorites ≥ ",
   min_chats: "Chats ≥ ",
   min_msgs: "Messages ≥ ",
