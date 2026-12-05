@@ -46,6 +46,7 @@ class CatalogTests(unittest.TestCase):
             (5, 20),
             app.discovery_searches,
             app.favorite_confidence,
+            app.rate_authors,
         )
         self.cat.path = Path(temp.name) / "catalog.db"
         patcher = patch.object(app, "catalog", self.cat)
@@ -246,6 +247,50 @@ class CatalogTests(unittest.TestCase):
                 heroes = {c["name"] for c in self.client.get("/api/discovery").json["heroes"]}
                 expected = [n for n in (f"S{i:02}" for i in range(40)) if n not in heroes][:8]
                 self.assertEqual(shown, expected)
+
+    def test_authors_row_sums_cards_and_scores_like_a_card(self):
+        def by(author, name, **counts):
+            return fixture(f"{author} {name}", author=author, author_path=f"{author}/{name}", **counts)
+
+        cards = [by("prolific", f"c{i}", favorites=10, chats=100, messages=2000, downloads=50) for i in range(4)]
+        cards += [by("solo", f"c{i}", favorites=99) for i in range(3)]  # under 4 cards
+        cards += [by("Anonymous", f"c{i}") for i in range(6)]
+        cards += [by("second", f"c{i}", favorites=1, chats=10, messages=30, downloads=5) for i in range(5)]
+        self.cat.ingest(cards, time.time())
+        rows = {r["id"]: r for r in self.client.get("/api/discovery").json["rows"]}
+        authors = {a["author"]: a for a in rows["authors"]["cards"]}
+        self.assertEqual(set(authors), {"prolific", "second"})
+        top = authors["prolific"]
+        self.assertEqual(
+            (top["card_count"], top["favorites"], top["chats"], top["messages"], top["downloads"]),
+            (4, 40, 400, 8000, 200),
+        )
+        self.assertAlmostEqual(top["smoothed_depth"], app.calculate_smoothed_depth(8000, 400))
+        self.assertAlmostEqual(
+            top["smoothed_conversion"], app.calculate_smoothed_conversion(40, 400, 200)
+        )
+        # Medians come from the author pool, like a card's from its search.
+        pool = app.rate_authors(self.cat.snapshot(True)["cards"])
+        self.assertEqual({a["author"] for a in pool}, {"prolific", "second"})
+        self.assertEqual(rows["authors"]["cards"][0]["author"], "prolific")
+
+    def test_username_search_filters_upstream_and_keys_separately(self):
+        node = dict(id=1, fullPath="drivai/one", n_favorites=7, nChats=10, nMessages=100,
+                    starCount=11, createdAt=fixture()["created_at"], name="One", topics=[])
+        with patch.object(app, "fetch_chub_page", return_value=[node]) as fetch:
+            data = self.client.get("/api/query?username=Drivai").json
+            self.assertEqual(data["total"], 1)
+            self.assertTrue(all(call.args[-1] == "Drivai" for call in fetch.call_args_list))
+            calls = fetch.call_count
+            self.client.get("/api/query")  # a plain search is a different cache entry
+            self.assertGreater(fetch.call_count, calls)
+        with app.app.test_request_context("/api/query?username=bad name!"):
+            self.assertEqual(app.parameters()[0][10], "")
+        response = Mock(status_code=200)
+        response.json.return_value = {"data": {"nodes": []}}
+        with patch.object(app.requests, "get", return_value=response) as get:
+            app.fetch_chub_page("", 1, "default", True, {}, username="Drivai")
+        self.assertEqual(get.call_args.kwargs["params"]["username"], "Drivai")
 
     def test_search_requests_newest_first_and_distinct_pools(self):
         self.assertNotIn("n_favorites", app.SORT_STRATEGIES)

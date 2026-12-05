@@ -82,7 +82,7 @@ def tags(value):
 
 
 def matches(card, params):
-    query, included, any_tag, favs, chats, msgs, _, excluded, young, old = params
+    query, included, any_tag, favs, chats, msgs, _, excluded, young, old, user = params
     card_tags = card["_tags"]
     requested = tags(included)
     days = card["days_old"]
@@ -98,6 +98,7 @@ def matches(card, params):
         and card["messages"] >= msgs
         and (young is None or days is not None and days >= young)
         and (old is None or days is not None and days <= old)
+        and (not user or card.get("author", "").casefold() == user.casefold())
     )
 
 
@@ -119,7 +120,9 @@ def public(card):
 
 
 class Catalog:
-    def __init__(self, score, rarity, topics, minima, searches=None, confidence=None):
+    def __init__(
+        self, score, rarity, topics, minima, searches=None, confidence=None, authors=None
+    ):
         self.score, self.rarity, self.topics, self.minima = (
             score,
             rarity,
@@ -130,6 +133,8 @@ class Catalog:
         self.searches = searches or (lambda: [])
         # Ranks Instant Favorites; app passes the conversion prior it scores with.
         self.confidence = confidence or conversion_confidence
+        # Optional: rates authors from catalog cards for the Authors row.
+        self.authors = authors
         self.path = Path(os.getenv("GEMS_CATALOG_PATH", "data/discovery.sqlite3"))
         self.lock = threading.Lock()
         self.snapshots = {}
@@ -400,6 +405,13 @@ class Catalog:
                 and c["engagement"] >= 2
             ],
         )
+        if self.authors:
+            add(
+                "authors",
+                "Authors",
+                "Gem-rated by their cards' combined engagement",
+                self.authors(normal),
+            )
         optional = tags(os.getenv("GEMS_OPTIONAL_ROWS", ""))
         if "experimental" in optional:
             add(
@@ -426,6 +438,7 @@ class Catalog:
                 set(topic.get("exclude_tags", [])),
                 None,
                 None,
+                "",
             )
             search = recorded.get(key)
             if search and key in current and search[0] == current[key]:
