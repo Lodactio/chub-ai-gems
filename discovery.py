@@ -43,6 +43,22 @@ def conversion_confidence(card, strength=20.0, prior=0.05, z=CONVERSION_CONFIDEN
 SCORE_VERSION = 2  # 2: conversion exposure is chats + downloads
 
 
+# Per-search median depths remembered per card for Instant Favorites.
+MEDIAN_DEPTHS_KEPT = 32
+
+
+def lowest_median_depth(card, fallback=0.0):
+    """The lowest median depth among the searches that returned this card.
+
+    Falls back to the median of the search that last scored it, then to
+    ``fallback`` for records that never carried one.
+    """
+    medians = [v[0] for v in card.get("_median_depths", {}).values()]
+    if card.get("median_depth") is not None:
+        medians.append(card["median_depth"])
+    return min(medians) if medians else fallback
+
+
 def fingerprint(key):
     """Stable text form of a search key (its exclusion set is unordered)."""
     return json.dumps(
@@ -157,7 +173,11 @@ class Catalog:
                 )
             }
 
-    def ingest(self, cards, stamp):
+    def ingest(self, cards, stamp, key=None):
+        """Upsert a search's cards. With the search key, also remember the
+        search's median depth for each card (see lowest_median_depth)."""
+        search = fingerprint(key) if key is not None else None
+        oldest = stamp - setting("RETENTION_DAYS", 365) * 86400
         with closing(self.connect()) as db:
             for start in range(0, len(cards), 128):
                 with db:
@@ -173,9 +193,11 @@ class Catalog:
                         record = {}
                         first = stamp
                         sources = set(card.get("found_in", []))
+                        medians = {}
                         for oldpath, oldid, since, seen, data in rows:
                             previous = json.loads(data)
                             sources.update(previous.get("found_in", []))
+                            medians.update(previous.get("_median_depths", {}))
                             record.update(previous)
                             uid = uid or oldid
                             first = min(first, since)
@@ -198,6 +220,21 @@ class Catalog:
                         if not missing:
                             record["engagement_refreshed"] = stamp
                         record["found_in"] = sorted(sources)
+                        if search and card.get("median_depth") is not None:
+                            medians[search] = [card["median_depth"], stamp]
+                        # One entry per search that returned the card, newest kept.
+                        kept = sorted(
+                            (
+                                (k, v)
+                                for k, v in medians.items()
+                                if v[1] >= oldest
+                            ),
+                            key=lambda item: -item[1][1],
+                        )[:MEDIAN_DEPTHS_KEPT]
+                        if kept:
+                            record["_median_depths"] = dict(kept)
+                        else:
+                            record.pop("_median_depths", None)
                         for oldpath, *_ in rows:
                             if oldpath != path:
                                 db.execute("DELETE FROM cards WHERE path=?", (oldpath,))
@@ -323,9 +360,10 @@ class Catalog:
             "smoothed_depth",
         )
         # Favorites that come with real conversations, ranked by how surely
-        # the card converts: depth at least the catalog median, then the
-        # lower confidence bound on favorite conversion.
-        depth_floor = (
+        # the card converts: depth at least the lowest median depth of the
+        # searches it appears in, then the lower confidence bound on
+        # favorite conversion.
+        catalog_median = (
             statistics.median(c["smoothed_depth"] for c in normal) if normal else 0
         )
         for c in normal:
@@ -333,8 +371,12 @@ class Catalog:
         add(
             "conversion",
             "Instant Favorites",
-            "Reliably favorited, with above-median conversation depth",
-            [c for c in normal if c["smoothed_depth"] >= depth_floor],
+            "Reliably favorited, deeper than its searches' median",
+            [
+                c
+                for c in normal
+                if c["smoothed_depth"] >= lowest_median_depth(c, catalog_median)
+            ],
             "conversion_confidence",
         )
         modest = setting("BURIED_AUDIENCE", 500)

@@ -691,7 +691,7 @@ def execute(job):
                 _search_cache.pop(oldest, None)
 
         try:
-            catalog.ingest(processed, now)
+            catalog.ingest(processed, now, cache_key)
         except Exception:
             app.logger.exception("Discovery ingestion failed")
         return new_entry

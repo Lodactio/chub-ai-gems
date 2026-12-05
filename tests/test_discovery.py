@@ -190,6 +190,29 @@ class CatalogTests(unittest.TestCase):
         proven = app.favorite_confidence(dict(favorites=300, chats=500, downloads=400))
         self.assertLess(tiny, proven)
 
+    def test_instant_favorites_uses_lowest_search_median_depth(self):
+        def scored(name, median, depth=20.0):
+            return fixture(
+                name, gem_score=5.0, engagement=2, norm_depth=1, norm_conv=1,
+                median_depth=median, smoothed_depth=depth,
+            )
+
+        now = time.time()
+        deep_search, shallow_search = ("deep",), ("shallow",)
+        # Both cards sit at depth 20, inside a search whose median is 30.
+        self.cat.ingest([scored("Both", 30), scored("Deep only", 30)], now - 2, deep_search)
+        # "Both" also appears in a search whose median is 10.
+        self.cat.ingest([scored("Both", 10)], now - 1, shallow_search)
+        # A newer ingest of the deep search must not drop the shallow median.
+        self.cat.ingest([scored("Both", 30)], now, deep_search)
+        names = [
+            c["name"]
+            for c in self.client.get("/api/catalog?row=conversion").json["results"]
+        ]
+        self.assertEqual(names, ["Both"])
+        card = self.cat.snapshot(True)["cards"][0]
+        self.assertNotIn("_median_depths", app.public(card))
+
     def test_search_requests_newest_first_and_distinct_pools(self):
         self.assertNotIn("n_favorites", app.SORT_STRATEGIES)
         self.assertIn("last_activity_at", app.SORT_STRATEGIES)
