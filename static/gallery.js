@@ -62,15 +62,59 @@ function metrics(c) {
   m.firstChild.title = "Gem Score";
   return m;
 }
+const RARITY = {
+  Gold: ["⭐", "High Gem Score"],
+  Sapphire: ["💠", "Unusually deep conversations"],
+  Rose: ["💗", "Exceptional favorite conversion"],
+  Prismatic: ["🌟", "Several shiny signals at once"],
+};
+function fmt(n) {
+  n = Number(n) || 0;
+  if (n >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, "") + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, "") + "K";
+  return String(n);
+}
+function stats(c) {
+  const s = el("div", undefined, "stats");
+  for (const [cls, text, title] of [
+    ["fav", "♥ " + fmt(c.favorites), "Favorites"],
+    ["chat", "💬 " + fmt(c.chats), "Chats"],
+    ["msg", "✉ " + fmt(c.messages), "Messages"],
+    ["age", c.days_old == null ? "" : c.days_old + "d", "Days since creation"],
+  ]) {
+    if (!text) continue;
+    const span = el("span", text, cls);
+    span.title = title;
+    s.append(span);
+  }
+  return s;
+}
 function card(c, research) {
   const a = link("", chub(c), "card");
   a.dataset.rarity = c.rarity;
+  const figure = el("div", undefined, "art"),
+    gem = el("span", "◆ " + c.gem_score.toFixed(1), "gem");
+  gem.title = "Gem Score";
+  figure.append(art(c), gem);
+  const shiny = RARITY[c.rarity];
+  if (shiny) {
+    const badge = el("span", shiny[0], "badge");
+    badge.title = c.rarity + " · " + shiny[1];
+    badge.setAttribute("aria-label", c.rarity);
+    figure.append(badge);
+  }
+  const signals = el("div", undefined, "metrics");
+  signals.append(
+    el("span", "Depth " + c.smoothed_depth.toFixed(1), "depth"),
+    el("span", "Conv " + Math.round(c.smoothed_conversion * 100) + "%", "conv"),
+  );
   const info = el("div", undefined, "info");
+  if (research) info.append(el("small", c.rarity));
   info.append(
-    el("small", c.rarity),
     el("strong", c.name),
     el("div", "by " + c.author, "by"),
-    metrics(c),
+    signals,
+    stats(c),
   );
   if (research) {
     for (const [name, value] of [
@@ -89,11 +133,10 @@ function card(c, research) {
       el(
         "p",
         [
-          c.favorites + " favorites",
-          c.chats + " chats",
-          c.messages + " messages",
-          c.downloads + " downloads",
-          c.days_old == null ? "Age unknown" : c.days_old + " days old",
+          fmt(c.downloads) + " downloads",
+          c.created_at
+            ? "Created " + String(c.created_at).slice(0, 10)
+            : "Age unknown",
         ].join(" · "),
       ),
     );
@@ -115,7 +158,7 @@ function card(c, research) {
     .slice(0, research ? undefined : 2)
     .forEach((t) => chips.append(el("span", t)));
   info.append(chips);
-  a.append(art(c), info);
+  a.append(figure, info);
   return a;
 }
 function contentParams() {
@@ -139,7 +182,7 @@ function feature(heroes) {
       el("h1", "Discover character gems"),
       el(
         "p",
-        "No featured cards in this age window yet. Each completed search adds cards to the catalog.",
+        "No featured cards yet. Discovery searches and each completed search add cards to the catalog.",
       ),
       button("Search Chub", () => form.requestSubmit(), "primary"),
     );
@@ -155,7 +198,7 @@ function feature(heroes) {
     el("div", "by " + c.author, "by"),
     el("p", c.tagline),
     metrics(c),
-    el("small", "Selected from the highest catalog scores"),
+    el("small", "Selected from the highest catalog scores", "note"),
   );
   const actions = el("div", undefined, "actions");
   actions.append(link("Open on Chub ↗", chub(c), "action primary"));
@@ -351,7 +394,7 @@ async function results() {
     total +
     " cards · " +
     (catalogMode
-      ? "Catalog-relative scores"
+      ? "Scores from each card's latest search"
       : data.pool_size_raw +
         " pool entries · " +
         data.pool_size_unique +
