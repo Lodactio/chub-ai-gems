@@ -14,7 +14,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from flask import Flask, render_template, request, jsonify, Response
 from datetime import datetime, timezone
-from discovery import Catalog, matches, public
+from discovery import Catalog, Refresher, matches, public
 from search_queue import Busy, Scheduler, UpstreamGate, setting
 
 # ─── Tunable constants ───
@@ -55,6 +55,7 @@ SHOWCASE_CACHE_TTL = 86400  # 24 hours, in seconds
 SEARCH_CACHE_TTL = 86400  # 24 hours, in seconds
 SEARCH_CACHE_MAX = 400  # entries aka full searches, caches X max individual searches
 SEARCH_CACHE_STALE_TTL_MULTIPLIER = 2
+DISCOVERY_CATALOG_ROW = "catalog"  # full search that seeds the catalog-wide rows
 
 # Request validation and RSS
 QUERY_MAX_LENGTH = 200
@@ -724,9 +725,40 @@ def score_catalog(cards):
     return calculate_gem_scores(cards)
 
 
-catalog = Catalog(score_catalog, rarity, topic_rows, (SHOWCASE_MIN_CHATS, SHOWCASE_MIN_MESSAGES))
+def topic_key(topic):
+    """The full-search key behind a discovery topic row (same shape as parameters())."""
+    tags = ','.join(sorted({t.strip().lower() for t in topic.get('tags', '').split(',') if t.strip()}))
+    return (topic.get('query', '').lower().strip(), tags, not topic.get('exclusive'),
+            topic.get('min_favs', 0), SHOWCASE_MIN_CHATS, SHOWCASE_MIN_MESSAGES, True,
+            frozenset(t.lower().strip() for t in topic.get('exclude_tags', []) if t.strip()),
+            setting("MIN_AGE", 7, 0), setting("MAX_AGE", 180))
+
+
+def discovery_searches():
+    """Every landing-page discovery search: the catalog-wide pool, then each topic row."""
+    window = (setting("MIN_AGE", 7, 0), setting("MAX_AGE", 180))
+    return [(DISCOVERY_CATALOG_ROW, ('', '', True, 0, 0, 0, True, frozenset(), *window)),
+            *((row, topic_key(topic)) for row, topic in topic_rows())]
+
+
+catalog = Catalog(score_catalog, rarity, topic_rows, (SHOWCASE_MIN_CHATS, SHOWCASE_MIN_MESSAGES),
+                  discovery_searches)
 scheduler = Scheduler(execute)
 gate = UpstreamGate()
+refresher = Refresher(scheduler, catalog, discovery_searches, SEARCH_CACHE_TTL, app.logger)
+
+
+def start_discovery_refresh():
+    """Queue the discovery searches now and again as each one's cache expires."""
+    if os.environ.get("GEMS_DISCOVERY_REFRESH", "true").strip().lower() in ("1", "true", "yes", "on"):
+        refresher.start()
+
+
+@app.before_request
+def ensure_discovery_refresh():
+    # Launchers start it at boot; this covers servers that import app:app directly.
+    if refresher.thread is None:
+        start_discovery_refresh()
 
 
 @app.get("/api/discovery")
@@ -759,8 +791,18 @@ def catalog_results():
 def queue_metrics():
     with scheduler.lock:
         scheduler.clean()
-        return jsonify(**scheduler.counts, queued=len(scheduler.queue), active=scheduler.active,
-                       rate_limits=gate.events)
+        counts = dict(scheduler.counts, queued=len(scheduler.queue), active=scheduler.active,
+                      rate_limits=gate.events)
+    try:
+        refreshed = catalog.refreshed()
+    except Exception:
+        refreshed = {}
+    counts["discovery"] = dict(
+        running=refresher.current,
+        rows={row: dict(refreshed=refreshed[row][1] if row in refreshed else None,
+                        expires=refreshed[row][1] + SEARCH_CACHE_TTL if row in refreshed else None)
+              for row, _ in discovery_searches()})
+    return jsonify(counts)
 
 
 @app.get("/api/query")
@@ -817,6 +859,7 @@ if __name__ == '__main__':
     print("  💎 Chub AI Gems — Discovery Catalog")
     print("=" * STARTUP_SEPARATOR_WIDTH)
     print(f"  Search: {len(SORT_STRATEGIES)} pools × {PAGES_PER_SORT} pages = {total_calls} calls")
+    print(f"  Discovery: {len(discovery_searches())} full searches, refreshed as cache expires ({SEARCH_CACHE_TTL}s)")
     print(f"  Showcase: {len(SHOWCASE_TOPICS)} topics × top {SHOWCASE_CARDS_PER_TOPIC} each (cached {SHOWCASE_CACHE_TTL}s)")
     print(f"  Gem = (depth/med + conv/med) × log(favs + 1)")
     if AUTH_ENABLED:
@@ -828,23 +871,34 @@ if __name__ == '__main__':
     print("=" * STARTUP_SEPARATOR_WIDTH)
 
     try:
-        from gunicorn.app.wsgiapp import run
-        import sys
-        # Single worker + threads: in-memory caches & rate limiter are per-process,
-        # so one shared process keeps them coherent (app is I/O-bound on the Chub API).
-        sys.argv = [
-            'gunicorn',
-            '-w', str(SERVER_WORKERS),
-            '-b', f'{SERVER_HOST}:{SERVER_PORT}',
-            '--max-requests', str(SERVER_MAX_REQUESTS),        # Recycle after the configured request count
-            '--max-requests-jitter', str(SERVER_MAX_REQUESTS_JITTER),    # Stagger so they don't all die at once
-            '--timeout', str(SERVER_TIMEOUT_SECONDS),                # Kill stuck workers
-            '--graceful-timeout', str(SERVER_GRACEFUL_TIMEOUT_SECONDS),       # Allow active requests to finish
-            '--worker-class', 'gthread',      # Threaded workers for your I/O-heavy API calls
-            '--threads', str(SERVER_THREADS),                 # Threads per worker
-            'app:app'
-        ]
-        run()
+        from gunicorn.app.base import BaseApplication
     except ImportError:
         from waitress import serve
+        start_discovery_refresh()
         serve(app, host=SERVER_HOST, port=SERVER_PORT, threads=SERVER_THREADS)
+    else:
+        class GemsServer(BaseApplication):
+            # Serves this module's app in-process so the worker owns the same
+            # scheduler, caches and discovery refresher.
+            def load_config(self):
+                options = {
+                    # Single worker + threads: in-memory caches & rate limiter are per-process,
+                    # so one shared process keeps them coherent (app is I/O-bound on the Chub API).
+                    'workers': SERVER_WORKERS,
+                    'bind': f'{SERVER_HOST}:{SERVER_PORT}',
+                    'max_requests': SERVER_MAX_REQUESTS,                # Recycle after the configured request count
+                    'max_requests_jitter': SERVER_MAX_REQUESTS_JITTER,  # Stagger so they don't all die at once
+                    'timeout': SERVER_TIMEOUT_SECONDS,                  # Kill stuck workers
+                    'graceful_timeout': SERVER_GRACEFUL_TIMEOUT_SECONDS,  # Allow active requests to finish
+                    'worker_class': 'gthread',                          # Threaded workers for I/O-heavy API calls
+                    'threads': SERVER_THREADS,                          # Threads per worker
+                    # Threads do not survive fork: start discovery inside the worker.
+                    'post_worker_init': lambda worker: start_discovery_refresh(),
+                }
+                for name, value in options.items():
+                    self.cfg.set(name, value)
+
+            def load(self):
+                return app
+
+        GemsServer().run()

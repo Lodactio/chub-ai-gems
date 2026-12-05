@@ -35,7 +35,7 @@ $$\text{smoothed depth} = \frac{\text{messages} + C \times \text{prior}}{\text{c
   - 🌟 Rainbow — multiple signals firing at once
 - **Discovery rows** — browse each eligible showcase category, seasonal picks and engagement leaders
 - **Tag discovery** — browse the catalog by its most frequent eligible tags
-- **Smart Caching** — search results cached 24h, showcase cached 24h
+- **Smart Caching** — search results cached 24h, showcase cached 24h; discovery rows re-run their searches as that cache expires
 - **Production Ready** — rate limiting, input validation, security headers, WSGI server
 
 ## Quick Start
@@ -108,7 +108,7 @@ That's thumbnail bait. Gems ranks it lower than a card with 500 favorites, 2,000
 
 Run the existing launcher with a single threaded WSGI process. The built-in Gunicorn and Waitress launch configurations use one process. Multiple WSGI processes or replicas have separate queues and must not share an upstream request budget. Worker recycling is disabled so polling traffic cannot interrupt long searches.
 
-Open `/` for discovery or `/search` for upstream search. The first successful search creates catalog records. The home page never fetches cards from Chub. Normal searches use pool-relative scores. Discovery uses the same scoring code with medians from retained catalog cards allowed by the selected content setting. Unknown content classification is excluded in safe mode. Normal discovery ages are inclusive UTC creation-date boundaries. Topic keywords match the available name, author path, tagline and tags. Chub’s private full-text index is unavailable locally.
+Open `/` for discovery or `/search` for upstream search. Each landing-page discovery item is a full search: one catalog-wide search within the discovery age window seeds the engagement rows (Crown Jewels, Fresh, Buried Treasure…), and every topic row, including the seasonal one, runs its own search with its query, tags, exclusions and minimums. At server launch these searches go through the shared queue one at a time, so user searches keep their FIFO place. Each is queued again when its search cache entry expires (`SEARCH_CACHE_TTL`, 24 hours), or when its parameters change, such as a new season. A failed refresh is retried after `GEMS_DISCOVERY_RETRY` seconds. A topic row shows the catalog cards its latest search returned. Until a row's first search completes, it falls back to matching catalog records locally. Results are recorded in SQLite, so after a restart only expired searches run again. User searches still add catalog records. Page requests never wait on Chub. Normal searches use pool-relative scores. Discovery uses the same scoring code with medians from retained catalog cards allowed by the selected content setting. Unknown content classification is excluded in safe mode. Normal discovery ages are inclusive UTC creation-date boundaries. Topic keywords match the available name, author path, tagline and tags. Chub’s private full-text index is unavailable locally.
 
 SQLite initializes the schema on first read or write. Mount the directory containing `GEMS_CATALOG_PATH` on persistent storage, including SQLite’s WAL sidecars. The initial schema needs no manual migration. Upserts reconcile stable IDs with canonical paths, preserving metadata across renames. Search results populate the projection in batches of 128. An ingestion failure is logged and leaves the completed search usable. The search cache, queue and opaque status subscriptions live in memory. After a restart, submit interrupted searches again. Persistent catalog rows remain available.
 
@@ -125,8 +125,10 @@ SQLite initializes the schema on first read or write. Mount the directory contai
 | GEMS_QUEUE_CAPACITY / GEMS_MAX_SUBSCRIPTIONS | 16 / 1024 | Waiting jobs and retained subscriptions |
 | GEMS_QUEUE_TTL / GEMS_JOB_TIMEOUT / GEMS_STATUS_TTL | 300 / 240 / 120 | Waiting, dispatch and result lifetimes in seconds |
 | GEMS_RETRIES / GEMS_BACKOFF_MAX | 2 / 30 | Retries per throttled page and fallback backoff limit in seconds |
+| GEMS_DISCOVERY_REFRESH | true | Run the discovery searches at launch and on cache expiry |
+| GEMS_DISCOVERY_RETRY | 300 | Seconds before a failed discovery search is queued again |
 
-The asynchronous UI submits `POST /api/search`, polls its returned bearer token at `GET /api/search/<token>`, and detaches with DELETE. Fresh hits bypass scheduling. Equivalent misses share one job and can use different display sorts. Legacy `GET /api/query` waits on the same scheduler. `GET /api/queue` exposes aggregate counts. A 429 pauses upstream dispatch across jobs and legacy showcase requests. On a page failure, a previous complete result within the stale window may be returned with `stale: true`. No partial search enters the cache. RSS and showcase endpoints remain available.
+The asynchronous UI submits `POST /api/search`, polls its returned bearer token at `GET /api/search/<token>`, and detaches with DELETE. Fresh hits bypass scheduling. Equivalent misses share one job and can use different display sorts. Legacy `GET /api/query` waits on the same scheduler. `GET /api/queue` exposes aggregate counts and each discovery search's refresh and expiry times. A 429 pauses upstream dispatch across jobs and legacy showcase requests. On a page failure, a previous complete result within the stale window may be returned with `stale: true`. No partial search enters the cache. RSS and showcase endpoints remain available.
 
 Catalog snapshots refresh after writes on a bounded cadence and survive for 15 minutes for consistent pagination. Old shared row URLs can open the current snapshot. `/api/discovery` returns bounded previews. `/api/catalog` accepts a row, filters, snapshot version and offset. Each page returns at most 60 cards.
 

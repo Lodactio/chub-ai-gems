@@ -14,6 +14,7 @@ from playwright.sync_api import sync_playwright, expect
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+os.environ["GEMS_DISCOVERY_REFRESH"] = "false"  # use fixture records only
 import app
 from test_discovery import fixture
 

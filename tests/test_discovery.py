@@ -6,8 +6,11 @@ import unittest
 from datetime import date, timedelta, datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
+
+os.environ["GEMS_DISCOVERY_REFRESH"] = "false"  # tests drive refreshes themselves
 import app
 from search_queue import Scheduler, Busy, UpstreamGate
+from discovery import Refresher
 
 
 def fixture(name="Card", days=7, topics=("rpg",), **overrides):
@@ -37,7 +40,11 @@ class CatalogTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.cat = app.Catalog(
-            app.calculate_gem_scores, app.rarity, app.topic_rows, (5, 20)
+            app.calculate_gem_scores,
+            app.rarity,
+            app.topic_rows,
+            (5, 20),
+            app.discovery_searches,
         )
         self.cat.path = Path(temp.name) / "catalog.db"
         patcher = patch.object(app, "catalog", self.cat)
@@ -89,6 +96,84 @@ class CatalogTests(unittest.TestCase):
             cards = self.client.get("/api/catalog?row=" + row).json["results"]
             self.assertCountEqual(names, [c["name"] for c in cards])
         self.assertEqual(self.client.get("/api/catalog?version=gone").status_code, 410)
+
+    def test_topic_rows_follow_their_full_search(self):
+        key = dict(app.discovery_searches())["rpg"]
+        self.cat.ingest(
+            [
+                fixture("Upstream match", topics=["adventure"]),
+                fixture("Local only"),
+                fixture("Excluded", topics=["adventure", "feet"]),
+            ],
+            time.time(),
+        )
+        self.cat.record_search(
+            "rpg",
+            key,
+            [{"author_path": "test/Upstream match"}, {"author_path": "test/Excluded"}],
+            time.time(),
+        )
+        names = lambda row: [
+            c["name"]
+            for c in self.client.get("/api/catalog?row=" + row).json["results"]
+        ]
+        self.assertCountEqual(names("rpg"), ["Upstream match", "Excluded"])
+        self.cat.record_search("gentlemen", ("outdated",), [], time.time())
+        self.assertEqual(names("gentlemen"), [])  # falls back to local matching
+        self.cat.record_search(
+            "gentlemen",
+            dict(app.discovery_searches())["gentlemen"],
+            [{"author_path": "test/Excluded"}],
+            time.time(),
+        )
+        self.assertEqual(names("gentlemen"), [])  # excluded tags still apply
+
+    def test_refresher_resolves_each_search_and_requeues_on_expiry(self):
+        node = dict(
+            id=1,
+            fullPath="u/one",
+            n_favorites=20,
+            nChats=10,
+            nMessages=100,
+            starCount=11,
+            createdAt=fixture()["created_at"],
+            name="One",
+            topics=["rpg"],
+        )
+        searches = app.discovery_searches()
+        refresher = Refresher(
+            app.scheduler, self.cat, app.discovery_searches, app.SEARCH_CACHE_TTL
+        )
+        pages = len(app.SORT_STRATEGIES) * app.PAGES_PER_SORT
+        with patch.object(app, "fetch_chub_page", return_value=[node]) as fetch:
+            wake = refresher.run_once()
+            self.assertEqual(fetch.call_count, len(searches) * pages)
+            self.assertEqual(set(self.cat.refreshed()), {row for row, _ in searches})
+            self.assertGreater(wake, time.time() + app.SEARCH_CACHE_TTL - 60)
+            rows = {r["id"]: r for r in self.client.get("/api/discovery").json["rows"]}
+            self.assertEqual([c["name"] for c in rows["rpg"]["cards"]], ["One"])
+            refresher.run_once()
+            self.assertEqual(fetch.call_count, len(searches) * pages)
+            app._search_cache.clear()
+            with patch.object(
+                app.time, "time", return_value=time.time() + app.SEARCH_CACHE_TTL
+            ), patch(
+                "discovery.time.time",
+                return_value=time.time() + app.SEARCH_CACHE_TTL,
+            ):
+                refresher.run_once()
+            self.assertEqual(fetch.call_count, 2 * len(searches) * pages)
+
+    def test_refresher_backs_off_failed_searches(self):
+        refresher = Refresher(
+            app.scheduler, self.cat, app.discovery_searches, app.SEARCH_CACHE_TTL
+        )
+        with patch.object(app, "fetch_chub_page", side_effect=RuntimeError("down")):
+            wake = refresher.run_once()
+        self.assertFalse(self.cat.refreshed())
+        self.assertEqual(set(refresher.failed), {r for r, _ in app.discovery_searches()})
+        self.assertLessEqual(wake, time.time() + refresher.retry_after)
+        self.assertEqual(refresher.due()[0], [])
 
     def test_window_rollover(self):
         for month, day, label in [

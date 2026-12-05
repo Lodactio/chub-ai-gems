@@ -12,7 +12,14 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from search_queue import setting
+from search_queue import Busy, setting
+
+
+def fingerprint(key):
+    """Stable text form of a search key (its exclusion set is unordered)."""
+    return json.dumps(
+        [sorted(part) if isinstance(part, frozenset) else part for part in key]
+    )
 
 
 def age(created, today):
@@ -54,13 +61,15 @@ def public(card):
 
 
 class Catalog:
-    def __init__(self, score, rarity, topics, minima):
+    def __init__(self, score, rarity, topics, minima, searches=None):
         self.score, self.rarity, self.topics, self.minima = (
             score,
             rarity,
             topics,
             minima,
         )
+        # Callable returning [(row id, search key)] for search-backed rows.
+        self.searches = searches or (lambda: [])
         self.path = Path(os.getenv("GEMS_CATALOG_PATH", "data/discovery.sqlite3"))
         self.lock = threading.Lock()
         self.snapshots = {}
@@ -73,7 +82,34 @@ class Catalog:
         db.execute("""CREATE TABLE IF NOT EXISTS cards (
             path TEXT PRIMARY KEY, card_id TEXT UNIQUE, first_seen REAL NOT NULL,
             last_seen REAL NOT NULL, record TEXT NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS searches (
+            row TEXT PRIMARY KEY, key TEXT NOT NULL, refreshed REAL NOT NULL,
+            members TEXT NOT NULL)""")
         return db
+
+    def record_search(self, row, key, cards, stamp):
+        """Remember which catalog cards the row's full search returned."""
+        members = sorted(
+            {c["author_path"].strip("/").casefold() for c in cards}
+            | {str(c["id"]) for c in cards if c.get("id") is not None}
+        )
+        with closing(self.connect()) as db, db:
+            db.execute(
+                "INSERT OR REPLACE INTO searches VALUES (?,?,?,?)",
+                (row, fingerprint(key), stamp, json.dumps(members)),
+            )
+        with self.lock:
+            self.revision += 1
+
+    def refreshed(self):
+        """Map each recorded row to (search key fingerprint, refresh time)."""
+        with closing(self.connect()) as db:
+            return {
+                row: (key, stamp)
+                for row, key, stamp in db.execute(
+                    "SELECT row,key,refreshed FROM searches"
+                )
+            }
 
     def ingest(self, cards, stamp):
         with closing(self.connect()) as db:
@@ -167,11 +203,17 @@ class Catalog:
                         [c["name"], c.get("tagline", ""), c["author_path"], *c["_tags"]]
                     ).casefold()
                     cards.append(c)
+                recorded = {
+                    row: (key, set(json.loads(members)))
+                    for row, key, members in db.execute(
+                        "SELECT row,key,members FROM searches"
+                    )
+                }
             self.score(cards)
             for c in cards:
                 c["rarity"] = self.rarity(c)
             cards.sort(key=lambda c: -c["gem_score"])
-            rows = self.build_rows(cards)
+            rows = self.build_rows(cards, recorded)
             seed = random.Random(bucket)
             seed.shuffle(rows)
             rows.sort(key=lambda row: not row.get("seasonal"))
@@ -188,7 +230,9 @@ class Catalog:
             self.snapshots[allow_adult, token] = snap
             return snap
 
-    def build_rows(self, cards):
+    def build_rows(self, cards, recorded=None):
+        recorded = recorded or {}
+        current = {row: fingerprint(key) for row, key in self.searches()}
         young, old = setting("MIN_AGE", 7, 0), setting("MAX_AGE", 180)
         normal = [
             c
@@ -278,11 +322,31 @@ class Catalog:
                 None,
                 None,
             )
+            search = recorded.get(key)
+            if search and key in current and search[0] == current[key]:
+                # The row's own full search already matched text and tags upstream;
+                # keep its cards and re-check the catalog's local thresholds.
+                members = search[1]
+                local = ("", "", True, *params[3:])
+                chosen = [
+                    c
+                    for c in normal
+                    if not c.get("is_fork")
+                    and (
+                        c["author_path"].strip("/").casefold() in members
+                        or str(c.get("id")) in members
+                    )
+                    and matches(c, local)
+                ]
+            else:
+                chosen = [
+                    c for c in normal if not c.get("is_fork") and matches(c, params)
+                ]
             add(
                 key,
                 topic["label"],
                 topic["tags"].replace(",", " · "),
-                [c for c in normal if not c.get("is_fork") and matches(c, params)],
+                chosen,
                 seasonal=key == "seasonal",
             )
         return rows
@@ -329,3 +393,105 @@ class Catalog:
             rows=previews,
             tags=[t for t, _ in cloud.most_common(32)],
         )
+
+
+class Refresher:
+    """Keeps every search-backed discovery row resolved.
+
+    At launch, and again whenever a row's recorded search outlives the search
+    cache TTL, the row's full search is queued through the shared scheduler one
+    at a time, so user searches keep their FIFO place and the queue keeps room.
+    """
+
+    def __init__(self, scheduler, catalog, searches, ttl, log=None):
+        self.scheduler, self.catalog, self.searches, self.ttl = (
+            scheduler,
+            catalog,
+            searches,
+            ttl,
+        )
+        self.log = log
+        self.wakeup = threading.Event()
+        self.thread = None
+        self.lock = threading.Lock()
+        self.retry_after = setting("DISCOVERY_RETRY", 300)
+        self.failed = {}
+        self.current = None
+
+    def start(self):
+        with self.lock:
+            if self.thread is None:
+                self.thread = threading.Thread(target=self.loop, daemon=True)
+                self.thread.start()
+        return self.thread
+
+    def due(self, now=None):
+        """Rows whose search is missing, expired, or for an outdated key."""
+        now = time.time() if now is None else now
+        recorded = self.catalog.refreshed()
+        pending, wake = [], now + self.ttl
+        for row, key in self.searches():
+            stamp = recorded.get(row)
+            expires = (
+                stamp[1] + self.ttl
+                if stamp and stamp[0] == fingerprint(key)
+                else now
+            )
+            expires = max(expires, self.failed.get(row, 0))
+            if expires <= now:
+                pending.append((row, key))
+            else:
+                wake = min(wake, expires)
+        return pending, wake
+
+    def resolve(self, row, key):
+        """Queue one full search and record its result. Returns success."""
+        s = self.scheduler
+        try:
+            token, job = s.submit(key, "gem_score")
+        except Busy:
+            return False
+        self.current = row
+        try:
+            job.done.wait(s.queue_ttl + s.budget + 60)
+            result = job.result
+            if result is None or result.get("stale"):
+                return False
+            self.catalog.record_search(row, key, result["processed"], result["ts"])
+            with s.lock:
+                s.counts["discovery_refreshes"] += 1
+            return True
+        finally:
+            self.current = None
+            s.detach(token)
+
+    def run_once(self):
+        """Resolve every due row; returns when the next one falls due."""
+        pending, wake = self.due()
+        for row, key in pending:
+            try:
+                ok = self.resolve(row, key)
+            except Exception:
+                ok = False
+                if self.log:
+                    self.log.exception("Discovery refresh for %s failed", row)
+            if ok:
+                self.failed.pop(row, None)
+            else:
+                self.failed[row] = time.time() + self.retry_after
+        if not pending:
+            return wake
+        # A reused cache entry can expire sooner than a fresh search would.
+        pending, wake = self.due()
+        return time.time() if pending else wake
+
+    def loop(self):
+        while True:
+            try:
+                wake = self.run_once()
+            except Exception:
+                if self.log:
+                    self.log.exception("Discovery refresh loop failed")
+                wake = time.time() + self.retry_after
+            self.wakeup.wait(max(1, min(wake - time.time(), 3600)))
+            self.wakeup.clear()
