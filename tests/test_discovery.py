@@ -315,6 +315,20 @@ class CatalogTests(unittest.TestCase):
         self.assertLessEqual(wake, time.time() + refresher.retry_after)
         self.assertEqual(refresher.due()[0], [])
 
+    def test_only_newest_snapshots_are_kept(self):
+        self.cat.ingest([fixture()], time.time())
+        versions = []
+        for _ in range(4):
+            self.cat.revision += 1
+            with patch("discovery.time.time", return_value=time.time() + 31 * (len(versions) + 1)):
+                versions.append(self.cat.snapshot(True)["version"])
+        self.cat.snapshot(False)
+        kept = [v for adult, v in self.cat.snapshots if adult]
+        self.assertEqual(kept, versions[-2:])
+        self.assertEqual(len(self.cat.snapshots), 3)  # plus one safe-mode snapshot
+        old = self.client.get("/api/catalog", query_string=dict(version=versions[0]))
+        self.assertEqual(old.status_code, 410)
+
     def test_window_rollover(self):
         for month, day, label in [
             (2, 6, "Goth"),

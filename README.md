@@ -126,10 +126,11 @@ SQLite initializes the schema on first read or write. Mount the directory contai
 | GEMS_RETRIES / GEMS_BACKOFF_MAX | 2 / 30 | Retries per throttled page and fallback backoff limit in seconds |
 | GEMS_DISCOVERY_REFRESH | true | Run the discovery searches at launch and on cache expiry |
 | GEMS_DISCOVERY_RETRY | 300 | Seconds before a failed discovery search is queued again |
+| GEMS_SNAPSHOTS_KEPT | 2 | Catalog snapshots kept per content setting (each is a full catalog copy) |
 
 The asynchronous UI submits `POST /api/search`, polls its returned bearer token at `GET /api/search/<token>`, and detaches with DELETE. Fresh hits bypass scheduling. Equivalent misses share one job and can use different display sorts. Legacy `GET /api/query` waits on the same scheduler. `GET /api/queue` exposes aggregate counts and each discovery search's refresh and expiry times. A 429 pauses upstream dispatch across jobs and legacy showcase requests. On a page failure, a previous complete result within the stale window may be returned with `stale: true`. No partial search enters the cache. RSS and showcase endpoints remain available.
 
-Catalog snapshots refresh after writes on a bounded cadence and survive for 15 minutes for consistent pagination. Old shared row URLs can open the current snapshot. `/api/discovery` returns bounded previews. `/api/catalog` accepts a row, filters, snapshot version and offset. Each page returns at most 60 cards.
+Catalog snapshots refresh after writes on a bounded cadence. Only the newest `GEMS_SNAPSHOTS_KEPT` per content setting are kept, and none for more than 15 minutes; scrolling past an evicted snapshot continues from the current one. Old shared row URLs can open the current snapshot. `/api/discovery` returns bounded previews. `/api/catalog` accepts a row, filters, snapshot version and offset. Each page returns at most 60 cards.
 
 Run `python -m unittest discover -s tests -v` for the offline regression suite. For browser checks, install Playwright and Pillow, run `python -m playwright install chromium`, then `python tests/check_layout.py`. Set `CHROMIUM_PATH` to use a system Chromium. Pass `--capture` to regenerate the review images. Desktop and phone screenshots in [docs/previews](docs/previews) use synthetic records and image crops from the existing project screenshot.
 

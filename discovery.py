@@ -317,6 +317,13 @@ class Catalog:
             )
             snap["home"] = self.home(snap)
             self.snapshots[allow_adult, token] = snap
+            # Keep only the newest few per content setting: each holds a full
+            # copy of the catalog. A page of an evicted version gets 410 and
+            # the browser reloads the current snapshot.
+            kept = setting("SNAPSHOTS_KEPT", 2)
+            mine = [k for k in self.snapshots if k[0] == allow_adult]
+            for old in mine[:-kept]:
+                del self.snapshots[old]
             return snap
 
     def build_rows(self, cards, recorded=None):
