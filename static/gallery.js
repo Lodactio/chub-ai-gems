@@ -89,20 +89,21 @@ function stats(c) {
   }
   return s;
 }
+function badge(c) {
+  const shiny = RARITY[c.rarity];
+  if (!shiny) return [];
+  const b = el("span", shiny[0], "badge");
+  b.title = c.rarity + " · " + shiny[1];
+  b.setAttribute("aria-label", c.rarity);
+  return [b];
+}
 function card(c, research) {
   const a = link("", chub(c), "card");
   a.dataset.rarity = c.rarity;
   const figure = el("div", undefined, "art"),
     gem = el("span", "◆ " + c.gem_score.toFixed(1), "gem");
   gem.title = "Gem Score";
-  figure.append(art(c), gem);
-  const shiny = RARITY[c.rarity];
-  if (shiny) {
-    const badge = el("span", shiny[0], "badge");
-    badge.title = c.rarity + " · " + shiny[1];
-    badge.setAttribute("aria-label", c.rarity);
-    figure.append(badge);
-  }
+  figure.append(art(c), gem, ...badge(c));
   const signals = el("div", undefined, "metrics");
   signals.append(
     el("span", "Depth " + c.smoothed_depth.toFixed(1), "depth"),
@@ -191,26 +192,57 @@ function feature(heroes) {
   }
   const c = heroes[heroIndex],
     hero = el("article", undefined, "hero"),
-    body = el("div");
+    body = el("div", undefined, "copy"),
+    show = (step) => {
+      heroIndex = (heroIndex + step + heroes.length) % heroes.length;
+      feature(heroes);
+    };
+  hero.dataset.rarity = c.rarity;
+  const label = el("small", "Featured gem · ", "eyebrow");
+  label.append(el("span", c.rarity, "rarity"));
   body.append(
-    el("small", "Featured gem · " + c.rarity),
+    label,
     el("h1", c.name),
     el("div", "by " + c.author, "by"),
     el("p", c.tagline),
     metrics(c),
+    stats(c),
     el("small", "Selected from the highest catalog scores", "note"),
   );
   const actions = el("div", undefined, "actions");
   actions.append(link("Open on Chub ↗", chub(c), "action primary"));
-  if (heroes.length > 1)
-    actions.append(
-      button("Next gem →", () => {
-        heroIndex = (heroIndex + 1) % heroes.length;
-        feature(heroes);
-      }),
+  if (heroes.length > 1) {
+    actions.append(button("Next gem →", () => show(1), "next"));
+    const dots = el("div", undefined, "dots");
+    heroes.forEach((h, i) => {
+      const dot = button("", () => show(i - heroIndex), "dot");
+      dot.dataset.rarity = h.rarity;
+      dot.setAttribute("aria-label", "Featured gem " + (i + 1) + ": " + h.name);
+      if (i === heroIndex) dot.setAttribute("aria-current", "true");
+      dots.append(dot);
+    });
+    actions.append(dots);
+    // Swipe between featured gems on touch screens.
+    let start = null;
+    hero.addEventListener(
+      "touchstart",
+      (e) => (start = e.touches[0]),
+      { passive: true },
     );
+    hero.addEventListener("touchend", (e) => {
+      if (!start) return;
+      const end = e.changedTouches[0],
+        dx = end.clientX - start.clientX,
+        dy = end.clientY - start.clientY;
+      start = null;
+      if (Math.abs(dx) > 50 && Math.abs(dx) > 1.5 * Math.abs(dy))
+        show(dx < 0 ? 1 : -1);
+    });
+  }
   body.append(actions);
-  hero.append(art(c, "backdrop"), body, art(c));
+  const figure = el("div", undefined, "art");
+  figure.append(art(c), ...badge(c));
+  hero.append(art(c, "backdrop"), body, figure);
   panel.append(hero);
 }
 async function json(url, opts) {
