@@ -39,10 +39,15 @@ def conversion_confidence(card, strength=20.0, prior=0.05, z=CONVERSION_CONFIDEN
     return max(0.0, mean - z * sd)
 
 
+# Bump when scoring changes so every recorded discovery search re-runs at launch.
+SCORE_VERSION = 2  # 2: conversion exposure is chats + downloads
+
+
 def fingerprint(key):
     """Stable text form of a search key (its exclusion set is unordered)."""
     return json.dumps(
-        [sorted(part) if isinstance(part, frozenset) else part for part in key]
+        [SCORE_VERSION]
+        + [sorted(part) if isinstance(part, frozenset) else part for part in key]
     )
 
 

@@ -235,6 +235,18 @@ class CatalogTests(unittest.TestCase):
                 refresher.run_once()
             self.assertEqual(fetch.call_count, 2 * len(searches) * pages)
 
+    def test_scoring_version_change_requeues_discovery(self):
+        import discovery
+
+        refresher = Refresher(
+            app.scheduler, self.cat, app.discovery_searches, app.SEARCH_CACHE_TTL
+        )
+        for row, key in app.discovery_searches():
+            self.cat.record_search(row, key, [], time.time())
+        self.assertEqual(refresher.due()[0], [])
+        with patch.object(discovery, "SCORE_VERSION", discovery.SCORE_VERSION + 1):
+            self.assertEqual(len(refresher.due()[0]), len(app.discovery_searches()))
+
     def test_refresher_backs_off_failed_searches(self):
         refresher = Refresher(
             app.scheduler, self.cat, app.discovery_searches, app.SEARCH_CACHE_TTL
