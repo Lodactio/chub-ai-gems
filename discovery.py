@@ -447,6 +447,8 @@ class Catalog:
                 topic["label"],
                 topic["tags"].replace(",", " · "),
                 chosen,
+                # The seasonal row leads with its most-talked-to cards.
+                "messages" if key == "seasonal" else "gem_score",
                 seasonal=key == "seasonal",
             )
         return rows

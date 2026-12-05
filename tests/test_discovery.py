@@ -213,6 +213,22 @@ class CatalogTests(unittest.TestCase):
         card = self.cat.snapshot(True)["cards"][0]
         self.assertNotIn("_median_depths", app.public(card))
 
+    def test_seasonal_row_sorts_by_messages(self):
+        tags = app.get_seasonal_topic()["tags"].split(",")
+        self.cat.ingest(
+            [
+                fixture("Quiet gem", topics=tags, messages=900, gem_score=50.0,
+                        engagement=2, norm_depth=1, norm_conv=1),
+                fixture("Busy", topics=tags, messages=90000, gem_score=5.0,
+                        engagement=2, norm_depth=1, norm_conv=1),
+            ],
+            time.time(),
+        )
+        cards = self.client.get("/api/catalog?row=seasonal").json["results"]
+        self.assertEqual([c["name"] for c in cards], ["Busy", "Quiet gem"])
+        crown = self.client.get("/api/catalog?row=crown").json["results"]
+        self.assertEqual(crown[0]["name"], "Quiet gem")
+
     def test_search_requests_newest_first_and_distinct_pools(self):
         self.assertNotIn("n_favorites", app.SORT_STRATEGIES)
         self.assertIn("last_activity_at", app.SORT_STRATEGIES)
