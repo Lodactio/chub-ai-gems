@@ -776,6 +776,10 @@ def rate_authors(cards):
             'nsfw': top.get('nsfw'),
             'card_count': len(own),
             'topics': [t for t, _ in tag_counts.most_common(4)],
+            # Lets catalog filters on the full author list work like on cards.
+            'days_old': None,
+            '_tags': {t.strip().casefold() for t in tag_counts},
+            '_text': ' '.join([top['author'], *tag_counts]).casefold(),
             **totals,
             'smoothed_depth': calculate_smoothed_depth(totals['messages'], totals['chats']),
             'smoothed_conversion': calculate_smoothed_conversion(

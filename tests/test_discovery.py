@@ -274,6 +274,24 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual({a["author"] for a in pool}, {"prolific", "second"})
         self.assertEqual(rows["authors"]["cards"][0]["author"], "prolific")
 
+    def test_authors_see_all_lists_every_author_and_filters(self):
+        cards = [
+            fixture(f"{a} {i}", author=a, author_path=f"{a}/{i}", topics=[tag], favorites=f)
+            for a, tag, f in [("alpha", "fantasy", 50), ("beta", "scifi", 5), ("Anonymous", "fantasy", 99)]
+            for i in range(4)
+        ]
+        cards += [fixture(f"x{i}", author=f"a{i}", author_path=f"a{i}/x") for i in range(30)]
+        self.cat.ingest(cards, time.time())
+        full = self.client.get("/api/catalog?source=catalog&row=authors").json
+        names = [c["author"] for c in full["results"]]
+        self.assertEqual((full["total"], full["title"]), (2, "Authors"))
+        self.assertEqual(names, ["alpha", "beta"])
+        self.assertTrue(all("_tags" not in c for c in full["results"]))
+        for query, expect in [("query=bet", ["beta"]), ("topics=fantasy", ["alpha"]),
+                              ("sort=favorites", ["alpha", "beta"]), ("username=Alpha", ["alpha"])]:
+            got = self.client.get("/api/catalog?row=authors&" + query).json["results"]
+            self.assertEqual([c["author"] for c in got], expect, query)
+
     def test_username_search_filters_upstream_and_keys_separately(self):
         node = dict(id=1, fullPath="drivai/one", n_favorites=7, nChats=10, nMessages=100,
                     starCount=11, createdAt=fixture()["created_at"], name="One", topics=[])

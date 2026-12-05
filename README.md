@@ -35,7 +35,7 @@ $$\text{smoothed depth} = \frac{\text{messages} + C \times \text{prior}}{\text{c
   - 🌟 Rainbow — multiple signals firing at once
 - **Discovery rows** — browse each eligible showcase category, seasonal picks and engagement leaders
 - **Tag discovery** — browse the catalog by its most frequent eligible tags
-- **Authors row** — authors with at least 4 catalog cards (Anonymous excluded), rated by summing their cards' favorites, chats, messages and downloads and scoring the totals like one card against the other authors; a tile opens a full Chub search for that author (`/search?username=…`)
+- **Authors row** — authors with at least 4 catalog cards (Anonymous excluded), rated by summing their cards' favorites, chats, messages and downloads and scoring the totals like one card against the other authors; a tile opens a full Chub search for that author (`/search?username=…`); See all lists every qualifying author, with the usual sort and filters
 - **Smart Caching** — search results cached 24h, showcase cached 24h; discovery rows re-run their searches as that cache expires
 - **Production Ready** — rate limiting, input validation, security headers, WSGI server
 
