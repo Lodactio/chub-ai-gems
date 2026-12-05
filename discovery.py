@@ -40,7 +40,7 @@ def conversion_confidence(card, strength=20.0, prior=0.05, z=CONVERSION_CONFIDEN
 
 
 # Bump when scoring changes so every recorded discovery search re-runs at launch.
-SCORE_VERSION = 2  # 2: conversion exposure is chats + downloads
+SCORE_VERSION = 3  # 2: chats + downloads exposure; 3: per-search median depths
 
 
 # Per-search median depths remembered per card for Instant Favorites.
