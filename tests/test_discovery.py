@@ -1,0 +1,292 @@
+import os
+import time
+import tempfile
+import threading
+import unittest
+from datetime import date, timedelta, datetime, timezone
+from pathlib import Path
+from unittest.mock import Mock, patch
+import app
+from search_queue import Scheduler, Busy, UpstreamGate
+
+
+def fixture(name="Card", days=7, topics=("rpg",), **overrides):
+    stamp = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    return dict(
+        dict(
+            id=name,
+            name=name,
+            author="test",
+            author_path="test/" + name,
+            topics=list(topics),
+            created_at=stamp,
+            chats=20,
+            favorites=15,
+            downloads=25,
+            messages=800,
+            nsfw=False,
+            smoothed_depth=app.calculate_smoothed_depth(800, 20),
+            smoothed_conversion=app.calculate_smoothed_conversion(15, 20, 25),
+        ),
+        **overrides,
+    )
+
+
+class CatalogTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.cat = app.Catalog(
+            app.calculate_gem_scores, app.rarity, app.topic_rows, (5, 20)
+        )
+        self.cat.path = Path(temp.name) / "catalog.db"
+        patcher = patch.object(app, "catalog", self.cat)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client = app.app.test_client()
+        app._rate_limits.clear()
+        app._search_cache.clear()
+
+    def test_empty_home_and_content(self):
+        with patch.object(app.requests, "get", side_effect=AssertionError):
+            self.assertFalse(self.client.get("/api/discovery").json["rows"])
+            self.cat.ingest(
+                [fixture("Adult", nsfw=True), fixture("Unknown", nsfw=None), fixture()],
+                time.time(),
+            )
+            safe = self.client.get("/api/discovery?nsfw=false").json
+            self.assertEqual(["Card"], [c["name"] for c in safe["heroes"]])
+
+    def test_registry_preview_parity_and_dates(self):
+        data = [
+            fixture(t["label"], topics=t["tags"].split(","), tagline=t["query"])
+            for _, t in app.topic_rows()
+        ]
+        data += [
+            fixture("Too new", 6),
+            fixture("Too old", 181),
+            fixture("Boundary", 180),
+            fixture("Unknown", created_at="bad"),
+            fixture("Missing male", topics=["fempov", "human"]),
+            fixture("Blocked", topics=["fempov", "male", "human", "feet"]),
+            fixture("Few", favorites=14),
+            fixture("No chats", chats=4),
+            fixture("Fork", is_fork=True),
+        ]
+        self.cat.ingest(data, time.time())
+        d = self.client.get("/api/discovery").json
+        rows = {r["id"]: r for r in d["rows"]}
+        for key, _ in app.topic_rows():
+            self.assertIn(key, rows)
+            full = self.client.get(
+                "/api/catalog", query_string=dict(row=key, version=d["version"])
+            ).json
+            self.assertTrue(
+                {c["name"] for c in rows[key]["cards"]}
+                <= {c["name"] for c in full["results"]}
+            )
+        for row, names in [("gentlemen", ["Gentlemen"]), ("rpg", ["RPG", "Boundary"])]:
+            cards = self.client.get("/api/catalog?row=" + row).json["results"]
+            self.assertCountEqual(names, [c["name"] for c in cards])
+        self.assertEqual(self.client.get("/api/catalog?version=gone").status_code, 410)
+
+    def test_window_rollover(self):
+        for month, day, label in [
+            (2, 6, "Goth"),
+            (2, 7, "Valentine's"),
+            (2, 22, "Goth"),
+            (3, 31, "April Fools"),
+            (4, 3, "Easter"),
+            (5, 15, "Summer"),
+            (11, 19, "Goth"),
+            (12, 1, "Christmas"),
+        ]:
+            self.assertEqual(
+                label, app.get_seasonal_topic(date(2025, month, day))["label"]
+            )
+
+    def test_upsert_rename_fallback_persistence(self):
+        now = time.time()
+        self.cat.ingest([fixture(id=None, tagline="Keep")], now - 3)
+        self.cat.ingest([fixture(tagline="")], now - 2)
+        self.cat.ingest([fixture(author_path="test/renamed", tagline="")], now - 1)
+        reopened = app.Catalog(
+            app.calculate_gem_scores, app.rarity, app.topic_rows, (5, 20)
+        )
+        reopened.path = self.cat.path
+        cards = reopened.snapshot(True)["cards"]
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(
+            (cards[0]["tagline"], cards[0]["author_path"]), ("Keep", "test/renamed")
+        )
+
+    def test_search_score_cache_and_background_ingestion(self):
+        node = dict(
+            id=1,
+            fullPath="u/one",
+            n_favorites=7,
+            nChats=10,
+            nMessages=100,
+            starCount=11,
+            createdAt=fixture()["created_at"],
+            name="One",
+            topics=["rpg"],
+        )
+        with patch.object(app, "fetch_chub_page", return_value=[node]) as fetch:
+            response = self.client.get("/api/query").json
+            self.assertEqual(
+                fetch.call_count, len(app.SORT_STRATEGIES) * app.PAGES_PER_SORT
+            )
+            self.assertEqual(response["pool_size_unique"], 1)
+            self.assertAlmostEqual(
+                response["results"][0]["gem_score"], 2 * app.math.log(8)
+            )
+            self.assertEqual(
+                self.client.post("/api/search?sort=depth").json["source"],
+                "search cache",
+            )
+            self.assertEqual(len(self.cat.snapshot(True)["cards"]), 1)
+            self.client.get("/api/discovery")
+            self.assertEqual(
+                fetch.call_count, len(app.SORT_STRATEGIES) * app.PAGES_PER_SORT
+            )
+
+    def test_failed_page_and_stale_cache(self):
+        with patch.object(app, "fetch_chub_page", side_effect=RuntimeError("upstream")):
+            self.assertEqual(self.client.get("/api/query").status_code, 502)
+            self.assertFalse(app._search_cache)
+            with app.app.test_request_context("/api/query"):
+                key, _ = app.parameters()
+            app._search_cache[key] = dict(
+                processed=[],
+                pool_size_raw=0,
+                pool_size_unique=0,
+                total=0,
+                ts=time.time() - app.SEARCH_CACHE_TTL - 1,
+            )
+            self.assertTrue(self.client.get("/api/query").json["stale"])
+
+    def test_async_routes_coalesce_and_leave_catalog_responsive(self):
+        started, release = threading.Event(), threading.Event()
+
+        def work(job):
+            started.set()
+            release.wait(2)
+            return dict(processed=[], pool_size_raw=0, pool_size_unique=0, total=0)
+
+        scheduler = Scheduler(work)
+        scheduler.capacity = 1
+        with patch.object(app, "scheduler", scheduler):
+            one = self.client.post("/api/search?topics=A,b").json["token"]
+            self.assertTrue(started.wait(1))
+            two = self.client.post("/api/search?topics=b,a&sort=depth").json["token"]
+            queued = self.client.post("/api/search?query=other").json["token"]
+            self.assertEqual(
+                self.client.get("/api/search/" + queued).json["position"], 1
+            )
+            self.assertEqual(
+                self.client.post("/api/search?nsfw=false").status_code, 503
+            )
+            with patch.object(app.gate, "until", time.monotonic() + 5):
+                self.assertEqual(
+                    self.client.get("/api/search/" + two).json["state"], "cooldown"
+                )
+                self.assertEqual(self.client.get("/api/discovery").status_code, 200)
+            self.client.delete("/api/search/" + one)
+            self.assertEqual(self.client.get("/api/search/" + one).status_code, 410)
+            self.client.delete("/api/search/" + queued)
+            job = scheduler.tokens[two][0]
+            release.set()
+            self.assertTrue(job.done.wait(1))
+            self.assertEqual(
+                self.client.get("/api/search/" + two).json["state"], "completed"
+            )
+            self.assertEqual(self.client.get("/api/queue").json["coalesced"], 1)
+
+    def test_incomplete_refresh_preserves_known_counts_and_date(self):
+        now = time.time()
+        self.cat.ingest([fixture()], now - 1)
+        self.cat.ingest(
+            [fixture(messages=0, created_at="invalid", _missing_counts=["messages"])],
+            now,
+        )
+        c = self.cat.snapshot(True)["cards"][0]
+        self.assertEqual(c["messages"], 800)
+        self.assertEqual(c["days_old"], 7)
+        self.assertEqual(c["engagement_refreshed"], now - 1)
+
+    def test_auth(self):
+        with patch.multiple(
+            app, AUTH_ENABLED=True, AUTH_USERNAME="u", AUTH_PASSWORD="p"
+        ):
+            for path in [
+                "/",
+                "/search",
+                "/api/catalog",
+                "/api/discovery",
+                "/api/search/token",
+                "/rss",
+                "/api/queue",
+            ]:
+                self.assertEqual(self.client.get(path).status_code, 401)
+            self.assertEqual(
+                self.client.get(
+                    "/", headers={"Authorization": "Basic dTpw"}
+                ).status_code,
+                200,
+            )
+
+
+class SchedulerTests(unittest.TestCase):
+    def test_fifo_coalescing_detach_expiry_and_capacity(self):
+        started, release = threading.Event(), threading.Event()
+
+        def run(job):
+            started.set()
+            release.wait(3)
+            return {"key": job.key}
+
+        s = Scheduler(run)
+        s.capacity = 1
+        first, j = s.submit(("a",), "depth")
+        self.assertTrue(started.wait(1))
+        other, same = s.submit(("a",), "favorites")
+        self.assertIs(j, same)
+        queued, q = s.submit(("b",), "depth")
+        with self.assertRaises(Busy):
+            s.submit(("c",), "depth")
+        self.assertTrue(s.detach(first))
+        self.assertIn(other, s.tokens)
+        s.detach(queued)
+        self.assertEqual(q.state, "cancelled")
+        _, q = s.submit(("b",), "depth")
+        q.created -= s.queue_ttl + 1
+        s.clean()
+        self.assertEqual(q.state, "expired")
+        s.detach(other)
+        release.set()
+        self.assertTrue(j.done.wait(2))
+        self.assertEqual(j.state, "completed")
+        last_token, last = s.submit(("z",), "depth")
+        last.done.wait(2)
+        last.ended -= s.status_ttl + 1
+        s.clean()
+        self.assertNotIn(last_token, s.tokens)
+
+    def test_429_gate_resume_and_deadline(self):
+        g = UpstreamGate()
+        rate = Mock(status_code=429, headers={"Retry-After": "0.05"})
+        good = Mock(status_code=200)
+        send = Mock(side_effect=[rate, good])
+        start = time.monotonic()
+        self.assertIs(g.request(send, start + 2), good)
+        self.assertGreaterEqual(time.monotonic() - start, 0.05)
+        self.assertEqual(g.events, 1)
+        g.until = time.monotonic() + 5
+        with self.assertRaises(TimeoutError):
+            g.request(send, time.monotonic() + 1)
+        self.assertEqual(send.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
