@@ -229,6 +229,24 @@ class CatalogTests(unittest.TestCase):
         crown = self.client.get("/api/catalog?row=crown").json["results"]
         self.assertEqual(crown[0]["name"], "Quiet gem")
 
+    def test_seasonal_preview_is_strict_top_order(self):
+        tags = app.get_seasonal_topic()["tags"].split(",")
+        cards = [
+            fixture(f"S{i:02}", topics=tags, author_path=f"a{i}/S{i:02}",
+                    messages=1000 * (40 - i), gem_score=float(i),
+                    engagement=2, norm_depth=1, norm_conv=1)
+            for i in range(40)
+        ]
+        self.cat.ingest(cards, time.time())
+        for bucket_seconds in ("3600", "7200"):
+            with patch.dict(os.environ, {"GEMS_ROTATION_SECONDS": bucket_seconds}):
+                self.cat.snapshots.clear()
+                rows = {r["id"]: r for r in self.client.get("/api/discovery").json["rows"]}
+                shown = [c["name"] for c in rows["seasonal"]["cards"]]
+                heroes = {c["name"] for c in self.client.get("/api/discovery").json["heroes"]}
+                expected = [n for n in (f"S{i:02}" for i in range(40)) if n not in heroes][:8]
+                self.assertEqual(shown, expected)
+
     def test_search_requests_newest_first_and_distinct_pools(self):
         self.assertNotIn("n_favorites", app.SORT_STRATEGIES)
         self.assertIn("last_activity_at", app.SORT_STRATEGIES)

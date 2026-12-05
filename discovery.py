@@ -459,7 +459,13 @@ class Catalog:
         normal = snap["cards"]
         used = set()
 
-        def choose(key, cards, count):
+        def choose(key, cards, count, ordered=False):
+            if ordered:
+                # Strict ranking order; authors already shown move to the end.
+                fresh = [c for c in cards if c["author_path"] not in used]
+                picks = (fresh + [c for c in cards if c["author_path"] in used])[:count]
+                used.update(c["author_path"] for c in picks)
+                return [public(c) for c in picks]
             candidates = cards[: max(count * 4, 24)]
             rng = random.Random(hashlib.sha256(f"{bucket}/{key}".encode()).digest())
             rng.shuffle(candidates)
@@ -479,7 +485,12 @@ class Catalog:
             start = bucket % len(heroes)
             heroes = heroes[start:] + heroes[:start]
         previews = [
-            {**r, "cards": choose(r["id"], r["cards"], 8), "total": len(r["cards"])}
+            {
+                **r,
+                # The seasonal row keeps its message order; others rotate.
+                "cards": choose(r["id"], r["cards"], 8, ordered=r["seasonal"]),
+                "total": len(r["cards"]),
+            }
             for r in rows
             if r["cards"]
         ]
