@@ -27,7 +27,7 @@ $$\text{smoothed depth} = \frac{\text{messages} + C \times \text{prior}}{\text{c
 
 ## Features
 
-- **6 Discovery Pools** — queries Chub's API across 6 different sort strategies (chat count, downloads, default, favorites, trending, newest) to build a diverse candidate pool
+- **6 Discovery Pools** — queries Chub's API across 6 different sort strategies (messages, downloads, default/favorites, last activity, trending, newest) to build a diverse candidate pool
 - **Shiny Cards** — exceptional cards get visual indicators:
   - ⭐ Gold — high gem score
   - 💠 Blue — unusually deep conversations
@@ -108,7 +108,7 @@ That's thumbnail bait. Gems ranks it lower than a card with 500 favorites, 2,000
 
 Run the existing launcher with a single threaded WSGI process. The built-in Gunicorn and Waitress launch configurations use one process. Multiple WSGI processes or replicas have separate queues and must not share an upstream request budget. Worker recycling is disabled so polling traffic cannot interrupt long searches.
 
-Open `/` for discovery or `/search` for upstream search. Each landing-page discovery item is a full search: one catalog-wide search within the discovery age window seeds the engagement rows (Crown Jewels, Fresh, Buried Treasure…), and every topic row, including the seasonal one, runs its own search with its query, tags, exclusions and minimums. At server launch these searches go through the shared queue one at a time, so user searches keep their FIFO place. Each is queued again when its search cache entry expires (`SEARCH_CACHE_TTL`, 24 hours), or when its parameters change, such as a new season. A failed refresh is retried after `GEMS_DISCOVERY_RETRY` seconds. A topic row shows the catalog cards its latest search returned. Until a row's first search completes, it falls back to matching catalog records locally. Results are recorded in SQLite, so after a restart only expired searches run again. User searches still add catalog records. Page requests never wait on Chub. Normal searches use pool-relative scores. Discovery uses the same scoring code with medians from retained catalog cards allowed by the selected content setting. Unknown content classification is excluded in safe mode. Normal discovery ages are inclusive UTC creation-date boundaries. Topic keywords match the available name, author path, tagline and tags. Chub’s private full-text index is unavailable locally.
+Open `/` for discovery or `/search` for upstream search. Each landing-page discovery item is a full search: one catalog-wide search seeds the engagement rows (Crown Jewels, Fresh, Buried Treasure…), and every topic row, including the seasonal one, runs its own search with its query, tags, exclusions and minimums. At server launch these searches go through the shared queue one at a time, so user searches keep their FIFO place. Each is queued again when its search cache entry expires (`SEARCH_CACHE_TTL`, 24 hours), or when its parameters change, such as a new season. A failed refresh is retried after `GEMS_DISCOVERY_RETRY` seconds. A topic row shows the catalog cards its latest search returned. Until a row's first search completes, it falls back to matching catalog records locally. Results are recorded in SQLite, so after a restart only expired searches run again. User searches still add catalog records. Page requests never wait on Chub. Scores are always pool-relative to the search that produced them: the catalog keeps each card's score from the latest search that observed it, and a topic row shows the scores its own search gave its cards, so a card on the landing page matches the search it came from. Records without a stored score are scored together as one pool. Unknown content classification is excluded in safe mode. Topic keywords match the available name, author path, tagline and tags. Chub’s private full-text index is unavailable locally.
 
 SQLite initializes the schema on first read or write. Mount the directory containing `GEMS_CATALOG_PATH` on persistent storage, including SQLite’s WAL sidecars. The initial schema needs no manual migration. Upserts reconcile stable IDs with canonical paths, preserving metadata across renames. Search results populate the projection in batches of 128. An ingestion failure is logged and leaves the completed search usable. The search cache, queue and opaque status subscriptions live in memory. After a restart, submit interrupted searches again. Persistent catalog rows remain available.
 
@@ -116,7 +116,6 @@ SQLite initializes the schema on first read or write. Mount the directory contai
 |---|---:|---|
 | GEMS_CATALOG_PATH | data/discovery.sqlite3 | SQLite file |
 | GEMS_RETENTION_DAYS | 365 | Retention since last observation |
-| GEMS_MIN_AGE / GEMS_MAX_AGE | 7 / 180 | Discovery age bounds |
 | GEMS_ROTATION_SECONDS | 21600 | Stable preview rotation interval |
 | GEMS_BURIED_AUDIENCE | 500 | Maximum chats or downloads for Buried Treasure |
 | GEMS_OPTIONAL_ROWS | empty | Comma-separated experimental,hall |

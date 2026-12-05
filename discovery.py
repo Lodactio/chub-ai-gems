@@ -56,6 +56,19 @@ def matches(card, params):
     )
 
 
+# Values a search computes against its own result pool.
+SCORE_FIELDS = (
+    "gem_score",
+    "engagement",
+    "norm_depth",
+    "norm_conv",
+    "median_depth",
+    "median_conv",
+    "smoothed_depth",
+    "smoothed_conversion",
+)
+
+
 def public(card):
     return {k: v for k, v in card.items() if not k.startswith("_")}
 
@@ -88,11 +101,13 @@ class Catalog:
         return db
 
     def record_search(self, row, key, cards, stamp):
-        """Remember which catalog cards the row's full search returned."""
-        members = sorted(
-            {c["author_path"].strip("/").casefold() for c in cards}
-            | {str(c["id"]) for c in cards if c.get("id") is not None}
-        )
+        """Remember which cards the row's full search returned, with that search's scores."""
+        members = {}
+        for c in cards:
+            scores = {k: c[k] for k in SCORE_FIELDS if k in c}
+            members[c["author_path"].strip("/").casefold()] = scores
+            if c.get("id") is not None:
+                members[str(c["id"])] = scores
         with closing(self.connect()) as db, db:
             db.execute(
                 "INSERT OR REPLACE INTO searches VALUES (?,?,?,?)",
@@ -203,13 +218,19 @@ class Catalog:
                         [c["name"], c.get("tagline", ""), c["author_path"], *c["_tags"]]
                     ).casefold()
                     cards.append(c)
-                recorded = {
-                    row: (key, set(json.loads(members)))
-                    for row, key, members in db.execute(
-                        "SELECT row,key,members FROM searches"
-                    )
-                }
-            self.score(cards)
+                recorded = {}
+                for row, key, members in db.execute(
+                    "SELECT row,key,members FROM searches"
+                ):
+                    members = json.loads(members)
+                    if isinstance(members, list):  # recorded before scores were kept
+                        members = dict.fromkeys(members, {})
+                    recorded[row] = (key, members)
+            # Each card keeps the score from the search that last observed it.
+            # Only records that never carried one are scored, as their own pool.
+            unscored = [c for c in cards if "gem_score" not in c]
+            if unscored:
+                self.score(unscored)
             for c in cards:
                 c["rarity"] = self.rarity(c)
             cards.sort(key=lambda c: -c["gem_score"])
@@ -233,12 +254,7 @@ class Catalog:
     def build_rows(self, cards, recorded=None):
         recorded = recorded or {}
         current = {row: fingerprint(key) for row, key in self.searches()}
-        young, old = setting("MIN_AGE", 7, 0), setting("MAX_AGE", 180)
-        normal = [
-            c
-            for c in cards
-            if c["days_old"] is not None and young <= c["days_old"] <= old
-        ]
+        normal = cards
         rows = []
         disabled = tags(os.getenv("GEMS_DISABLED_ROWS", ""))
 
@@ -266,7 +282,7 @@ class Catalog:
             "fresh",
             "Freshly Unearthed",
             "High-scoring cards up to 30 days old",
-            [c for c in normal if c["days_old"] <= 30],
+            [c for c in normal if c["days_old"] is not None and c["days_old"] <= 30],
         )
         add(
             "depth",
@@ -290,7 +306,8 @@ class Catalog:
             [
                 c
                 for c in normal
-                if c["days_old"] >= 30
+                if c["days_old"] is not None
+                and c["days_old"] >= 30
                 and max(c["downloads"], c["chats"]) <= modest
                 and c["engagement"] >= 2
             ],
@@ -326,18 +343,20 @@ class Catalog:
             if search and key in current and search[0] == current[key]:
                 # The row's own full search already matched text and tags upstream;
                 # keep its cards and re-check the catalog's local thresholds.
+                # Cards carry the scores this row's own search gave them.
                 members = search[1]
                 local = ("", "", True, *params[3:])
-                chosen = [
-                    c
-                    for c in normal
-                    if not c.get("is_fork")
-                    and (
-                        c["author_path"].strip("/").casefold() in members
-                        or str(c.get("id")) in members
-                    )
-                    and matches(c, local)
-                ]
+                chosen = []
+                for c in normal:
+                    scores = members.get(c["author_path"].strip("/").casefold())
+                    if scores is None:
+                        scores = members.get(str(c.get("id")))
+                    if scores is None or c.get("is_fork") or not matches(c, local):
+                        continue
+                    if scores:
+                        c = {**c, **scores}
+                        c["rarity"] = self.rarity(c)
+                    chosen.append(c)
             else:
                 chosen = [
                     c for c in normal if not c.get("is_fork") and matches(c, params)
@@ -354,12 +373,7 @@ class Catalog:
     def home(self, snap):
         bucket = snap["epoch"][1]
         rows = list(snap["rows"].values())
-        normal = [
-            c
-            for c in snap["cards"]
-            if c["days_old"] is not None
-            and setting("MIN_AGE", 7, 0) <= c["days_old"] <= setting("MAX_AGE", 180)
-        ]
+        normal = snap["cards"]
         used = set()
 
         def choose(key, cards, count):
