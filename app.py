@@ -186,8 +186,8 @@ def security_headers(response):
 SORT_STRATEGIES = [
     'msgs_user',
     'download_count',
-    'default',
-    'n_favorites',
+    'default',  # Chub's default order is by favorites
+    'last_activity_at',
     'trending',
     'created_at',
 ]
@@ -267,7 +267,7 @@ def fetch_chub_page(query, api_page, sort_by, nsfw, headers, topics='', inclusiv
         'page': str(api_page),
         'sort': sort_by,
         'venus': 'false',
-        'asc': 'true' if sort_by == 'created_at' else 'false',
+        'asc': 'false',  # descending: created_at returns the newest cards first
         'nsfw': 'true' if nsfw else 'false'
     }
     if topics.strip():

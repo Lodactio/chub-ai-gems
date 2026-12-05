@@ -128,6 +128,39 @@ class CatalogTests(unittest.TestCase):
         )
         self.assertEqual(names("gentlemen"), [])  # excluded tags still apply
 
+    def test_catalog_and_rows_keep_each_searchs_own_score(self):
+        key = dict(app.discovery_searches())["rpg"]
+        scored = lambda name, gem, **extra: fixture(
+            name, gem_score=gem, norm_depth=1, norm_conv=1, engagement=2, **extra
+        )
+        self.cat.ingest([scored("A", 5.0), scored("B", 9.0)], time.time())
+        crown = self.client.get("/api/catalog?row=crown").json["results"]
+        self.assertEqual([(c["name"], c["gem_score"]) for c in crown], [("B", 9.0), ("A", 5.0)])
+        self.cat.record_search(
+            "rpg",
+            key,
+            [
+                dict(author_path="test/A", gem_score=40.0, norm_depth=3),
+                dict(author_path="test/B", gem_score=2.0),
+            ],
+            time.time(),
+        )
+        self.cat.snapshots.clear()  # skip the bounded snapshot refresh cadence
+        rpg = self.client.get("/api/catalog?row=rpg").json["results"]
+        self.assertEqual([(c["name"], c["gem_score"]) for c in rpg], [("A", 40.0), ("B", 2.0)])
+        self.assertEqual(rpg[0]["norm_depth"], 3)
+        crown = self.client.get("/api/catalog?row=crown").json["results"]
+        self.assertEqual([c["gem_score"] for c in crown], [9.0, 5.0])
+
+    def test_search_requests_newest_first_and_distinct_pools(self):
+        self.assertNotIn("n_favorites", app.SORT_STRATEGIES)
+        self.assertIn("last_activity_at", app.SORT_STRATEGIES)
+        response = Mock(status_code=200)
+        response.json.return_value = {"data": {"nodes": []}}
+        with patch.object(app.requests, "get", return_value=response) as get:
+            app.fetch_chub_page("", 1, "created_at", True, {})
+        self.assertEqual(get.call_args.kwargs["params"]["asc"], "false")
+
     def test_refresher_resolves_each_search_and_requeues_on_expiry(self):
         node = dict(
             id=1,
