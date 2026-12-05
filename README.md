@@ -2,7 +2,7 @@
 
 A discovery engine for [Chub.ai](https://chub.ai) character cards that surfaces hidden gems using engagement-quality scoring instead of raw popularity.
 
-![Screenshot](Screenshot.png)
+![Discovery home with a sample catalog](docs/previews/1440-home.webp)
 
 ## The Problem
 
@@ -27,15 +27,15 @@ $$\text{smoothed depth} = \frac{\text{messages} + C \times \text{prior}}{\text{c
 
 ## Features
 
-- **7 Discovery Pools** — queries Chub's API across 6 different sort strategies (chat count, downloads, default, favorites, trending, newest) to build a diverse candidate pool
+- **6 Discovery Pools** — queries Chub's API across 6 different sort strategies (chat count, downloads, default, favorites, trending, newest) to build a diverse candidate pool
 - **Shiny Cards** — exceptional cards get visual indicators:
   - ⭐ Gold — high gem score
   - 💠 Blue — unusually deep conversations
   - 💗 Pink — exceptional conversion rate
   - 🌟 Rainbow — multiple signals firing at once
-- **Showcase Carousel** — rotating featured categories (RPG, Fantasy, Romance, etc.) with seasonal holiday themes
-- **Tag Cloud Background** — clickable tag cloud built from search results
-- **Smart Caching** — search results cached 60 min, showcase cached 24h
+- **Discovery rows** — browse each eligible showcase category, seasonal picks and engagement leaders
+- **Tag discovery** — browse the catalog by its most frequent eligible tags
+- **Smart Caching** — search results cached 24h, showcase cached 24h
 - **Production Ready** — rate limiting, input validation, security headers, WSGI server
 
 ## Quick Start
@@ -66,7 +66,7 @@ This will:
 python -m venv venv
 source venv/bin/activate  # Windows: venv\Scripts\activate
 pip install -r requirements.txt
-python chub_search_tool.py
+python app.py
 ```
 
 ## Usage
@@ -75,9 +75,9 @@ python chub_search_tool.py
 |---|---|---|
 | **Search** | blank (global top) | Keyword search against Chub's API |
 | **Sort** | 💎 Gem Score | How results are ranked |
-| **Min Fav** | 1410 | Minimum favorites threshold |
-| **Min Chat** | 10 | Minimum chat count |
-| **Min Msg** | 50 | Minimum message count |
+| **Min Fav** | 0 | Minimum favorites threshold |
+| **Min Chat** | 0 | Minimum chat count |
+| **Min Msg** | 0 | Minimum message count |
 | **Min Days** | any | Only cards at least N days old |
 | **Max Days** | any | Only cards at most N days old (e.g. `7` = last week's releases) |
 | **NSFW** | ✅ | Include NSFW cards |
@@ -85,8 +85,8 @@ python chub_search_tool.py
 Min/Max Days filter on card **creation date** and are applied server-side by the Chub API, so the whole discovery pool respects the range. Combine both for a window (e.g. Min 30 + Max 90 = cards created 1–3 months ago). Each card shows its age (🗓️) in the stats row.
 
 - Click the **💎 Chub AI Gems** title to reset to defaults
-- Click a **showcase category label** to search that topic
-- Click **background tags** to search that tag
+- Choose **See all** on a discovery row to browse its full catalog ranking
+- Choose a **tag** beneath the hero to browse matching catalog cards
 - Set all minimums to **0** for hidden gems discovery mode
 
 ## How Scoring Works
@@ -104,27 +104,33 @@ A card with 10,000 favorites but 200,000 chats and 400,000 messages has:
 
 That's thumbnail bait. Gems ranks it lower than a card with 500 favorites, 2,000 chats, and 100,000 messages (depth 50, conversion 25%).
 
-## Project Structure
+## Discovery and deployment
 
-```
-chub_search_tool/
-├── chub_search_tool.py   # Everything — server, API, frontend
-├── requirements.txt      # flask, requests, gunicorn, waitress
-├── run.sh                # Linux/Mac launcher
-├── run.bat               # Windows launcher
-└── README.md
-```
+Run the existing launcher with a single threaded WSGI process. The built-in Gunicorn and Waitress launch configurations use one process. Multiple WSGI processes or replicas have separate queues and must not share an upstream request budget. Worker recycling is disabled so polling traffic cannot interrupt long searches.
 
-## Configuration
+Open `/` for discovery or `/search` for upstream search. The first successful search creates catalog records. The home page never fetches cards from Chub. Normal searches use pool-relative scores. Discovery uses the same scoring code with medians from retained catalog cards allowed by the selected content setting. Unknown content classification is excluded in safe mode. Normal discovery ages are inclusive UTC creation-date boundaries. Topic keywords match the available name, author path, tagline and tags. Chub’s private full-text index is unavailable locally.
 
-All tunable constants are at the top of `chub_search_tool.py`:
+SQLite initializes the schema on first read or write. Mount the directory containing `GEMS_CATALOG_PATH` on persistent storage, including SQLite’s WAL sidecars. The initial schema needs no manual migration. Upserts reconcile stable IDs with canonical paths, preserving metadata across renames. Search results populate the projection in batches of 128. An ingestion failure is logged and leaves the completed search usable. The search cache, queue and opaque status subscriptions live in memory. After a restart, submit interrupted searches again. Persistent catalog rows remain available.
 
-```python
-C_DEPTH = 20.0          # Bayesian smoothing strength for depth
-PRIOR_DEPTH = 12.0      # Prior assumption for depth
-C_CONV = 20.0           # Bayesian smoothing strength for conversion
-PRIOR_CONV = 0.05       # Prior assumption for conversion (5%)
-```
+| Environment setting | Default | Purpose |
+|---|---:|---|
+| GEMS_CATALOG_PATH | data/discovery.sqlite3 | SQLite file |
+| GEMS_RETENTION_DAYS | 365 | Retention since last observation |
+| GEMS_MIN_AGE / GEMS_MAX_AGE | 7 / 180 | Discovery age bounds |
+| GEMS_ROTATION_SECONDS | 21600 | Stable preview rotation interval |
+| GEMS_BURIED_AUDIENCE | 500 | Maximum chats or downloads for Buried Treasure |
+| GEMS_OPTIONAL_ROWS | empty | Comma-separated experimental,hall |
+| GEMS_DISABLED_ROWS | empty | Comma-separated row IDs |
+| GEMS_ACTIVE_SEARCHES / GEMS_UPSTREAM_WORKERS | 1 / 8 | Concurrent searches and aggregate Chub requests |
+| GEMS_QUEUE_CAPACITY / GEMS_MAX_SUBSCRIPTIONS | 16 / 1024 | Waiting jobs and retained subscriptions |
+| GEMS_QUEUE_TTL / GEMS_JOB_TIMEOUT / GEMS_STATUS_TTL | 300 / 240 / 120 | Waiting, dispatch and result lifetimes in seconds |
+| GEMS_RETRIES / GEMS_BACKOFF_MAX | 2 / 30 | Retries per throttled page and fallback backoff limit in seconds |
+
+The asynchronous UI submits `POST /api/search`, polls its returned bearer token at `GET /api/search/<token>`, and detaches with DELETE. Fresh hits bypass scheduling. Equivalent misses share one job and can use different display sorts. Legacy `GET /api/query` waits on the same scheduler. `GET /api/queue` exposes aggregate counts. A 429 pauses upstream dispatch across jobs and legacy showcase requests. On a page failure, a previous complete result within the stale window may be returned with `stale: true`. No partial search enters the cache. RSS and showcase endpoints remain available.
+
+Catalog snapshots refresh after writes on a bounded cadence and survive for 15 minutes for consistent pagination. Old shared row URLs can open the current snapshot. `/api/discovery` returns bounded previews. `/api/catalog` accepts a row, filters, snapshot version and offset. Each page returns at most 60 cards.
+
+Run `python -m unittest discover -s tests -v` for the offline regression suite. For browser checks, install Playwright and Pillow, run `python -m playwright install chromium`, then `python tests/check_layout.py`. Set `CHROMIUM_PATH` to use a system Chromium. Pass `--capture` to regenerate the review images. Desktop and phone screenshots in [docs/previews](docs/previews) use synthetic records and image crops from the existing project screenshot.
 
 ### Basic Auth (optional)
 
@@ -144,3 +150,4 @@ bash run.sh
 | `GEMS_AUTH_PASSWORD` | *(empty)* | Login password — must be set when auth is enabled, otherwise all requests are rejected |
 
 When disabled (the default), the app behaves exactly as before.
+

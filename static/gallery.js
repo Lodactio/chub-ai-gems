@@ -1,0 +1,522 @@
+"use strict";
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const home = location.pathname === "/";
+const catalogMode = params.get("source") === "catalog";
+const form = $("search"),
+  advanced = $("advanced");
+let view =
+  localStorage.getItem("gem-view") === "research" ? "research" : "gallery";
+let token,
+  generation = 0,
+  version = params.get("version"),
+  loaded = [],
+  total = 0,
+  fetching = false;
+let heroIndex = 0;
+let controller = new AbortController();
+const el = (tag, text, cls) => {
+  const n = document.createElement(tag);
+  if (text !== undefined) n.textContent = text;
+  if (cls) n.className = cls;
+  return n;
+};
+function link(text, href, cls) {
+  const a = el("a", text, cls);
+  a.href = href;
+  return a;
+}
+function button(text, fn, cls) {
+  const b = el("button", text, cls);
+  b.type = "button";
+  b.onclick = fn;
+  return b;
+}
+function searchURL(p) {
+  return "/search?" + p;
+}
+function chub(c) {
+  return (
+    "https://chub.ai/characters/" +
+    c.author_path.split("/").map(encodeURIComponent).join("/")
+  );
+}
+function art(c, cls = "portrait") {
+  const fallback = el("span", "◇", cls + " placeholder");
+  fallback.setAttribute("aria-hidden", "true");
+  if (!/^https?:\/\//i.test(c.avatar_url || "")) return fallback;
+  const img = el("img", undefined, cls);
+  img.alt = "";
+  img.loading = cls === "portrait" ? "lazy" : "eager";
+  img.onerror = () => img.replaceWith(fallback);
+  img.src = c.avatar_url;
+  return img;
+}
+function metrics(c) {
+  const m = el("div", undefined, "metrics");
+  m.append(
+    el("span", "◆ " + c.gem_score.toFixed(1)),
+    el("span", "Depth " + c.smoothed_depth.toFixed(1)),
+    el("span", "Conv " + Math.round(c.smoothed_conversion * 100) + "%"),
+  );
+  m.firstChild.title = "Gem Score";
+  return m;
+}
+function card(c, research) {
+  const a = link("", chub(c), "card");
+  a.dataset.rarity = c.rarity;
+  const info = el("div", undefined, "info");
+  info.append(
+    el("small", c.rarity),
+    el("strong", c.name),
+    el("div", "by " + c.author, "by"),
+    metrics(c),
+  );
+  if (research) {
+    for (const [name, value] of [
+      ["Depth", c.norm_depth],
+      ["Conversion", c.norm_conv],
+    ]) {
+      const label = el("label", name, "signal"),
+        bar = el("meter");
+      bar.max = Math.max(3, value);
+      bar.value = value;
+      label.append(bar);
+      info.append(label);
+    }
+    if (c.tagline) info.append(el("p", c.tagline));
+    info.append(
+      el(
+        "p",
+        [
+          c.favorites + " favorites",
+          c.chats + " chats",
+          c.messages + " messages",
+          c.downloads + " downloads",
+          c.days_old == null ? "Age unknown" : c.days_old + " days old",
+        ].join(" · "),
+      ),
+    );
+    if (c.found_in?.length)
+      info.append(el("p", "Pools · " + c.found_in.join(", ")));
+    if (c.last_seen)
+      info.append(
+        el(
+          "p",
+          c.engagement_refreshed
+            ? "Metrics observed " +
+                new Date(c.engagement_refreshed * 1000).toLocaleDateString()
+            : "Metric freshness unknown",
+        ),
+      );
+  }
+  const chips = el("div", undefined, "tokens");
+  (c.topics || [])
+    .slice(0, research ? undefined : 2)
+    .forEach((t) => chips.append(el("span", t)));
+  info.append(chips);
+  a.append(art(c), info);
+  return a;
+}
+function contentParams() {
+  return new URLSearchParams({
+    nsfw: params.get("nsfw") || localStorage.getItem("gem-content") || "true",
+  });
+}
+function related(key, value) {
+  const p = contentParams();
+  p.set("source", "catalog");
+  p.set(key, value);
+  if (version) p.set("version", version);
+  return searchURL(p);
+}
+function feature(heroes) {
+  const panel = $("feature");
+  panel.replaceChildren();
+  if (!heroes.length) {
+    const box = el("div", undefined, "empty");
+    box.append(
+      el("h1", "Discover character gems"),
+      el(
+        "p",
+        "No featured cards in this age window yet. Each completed search adds cards to the catalog.",
+      ),
+      button("Search Chub", () => form.requestSubmit(), "primary"),
+    );
+    panel.append(box);
+    return;
+  }
+  const c = heroes[heroIndex],
+    hero = el("article", undefined, "hero"),
+    body = el("div");
+  body.append(
+    el("small", "Featured gem · " + c.rarity),
+    el("h1", c.name),
+    el("div", "by " + c.author, "by"),
+    el("p", c.tagline),
+    metrics(c),
+    el("small", "Selected from the highest catalog scores"),
+  );
+  const actions = el("div", undefined, "actions");
+  actions.append(link("Open on Chub ↗", chub(c), "action primary"));
+  if (heroes.length > 1)
+    actions.append(
+      button("Next gem →", () => {
+        heroIndex = (heroIndex + 1) % heroes.length;
+        feature(heroes);
+      }),
+    );
+  body.append(actions);
+  hero.append(art(c, "backdrop"), body, art(c));
+  panel.append(hero);
+}
+async function json(url, opts) {
+  const response = await fetch(url, { signal: controller.signal, ...opts });
+  const data = await response.json();
+  if (!response.ok) {
+    const error = new Error(data.error || "Request failed. Please retry.");
+    error.status = response.status;
+    throw error;
+  }
+  return data;
+}
+async function discover() {
+  const d = await json("/api/discovery?" + contentParams());
+  version = d.version;
+  feature(d.heroes);
+  for (const t of d.tags)
+    $("tags").append(link(t, related("topics", t), "tag"));
+  if (d.tags.length > 5) {
+    const expand = button(
+      "More tags",
+      () => {
+        const expanded = $("tags").classList.toggle("expanded");
+        expand.setAttribute("aria-expanded", expanded);
+        expand.textContent = expanded ? "Fewer tags" : "More tags";
+      },
+      "tag tag-toggle",
+    );
+    expand.setAttribute("aria-expanded", "false");
+    $("tags").prepend(expand);
+  }
+  for (const row of d.rows) {
+    const rail = el("section", undefined, "rail"),
+      head = el("div", undefined, "heading"),
+      label = el("div");
+    label.append(el("h2", row.title), el("p", row.reason));
+    const track = el("div", undefined, "track"),
+      actions = el("div", undefined, "actions");
+    for (const [text, dir] of [
+      ["‹", -1],
+      ["›", 1],
+    ]) {
+      const b = button(
+        text,
+        () => track.scrollBy({ left: dir * track.clientWidth * 0.8 }),
+        "scroll",
+      );
+      b.setAttribute(
+        "aria-label",
+        "Scroll " + row.title + (dir > 0 ? " right" : " left"),
+      );
+      actions.append(b);
+    }
+    actions.append(link("See all →", related("row", row.id)));
+    head.append(label, actions);
+    row.cards.forEach((c) => track.append(card(c, false)));
+    rail.append(head, track);
+    $("sections").append(rail);
+  }
+}
+function renderGrid() {
+  $("grid").className = view;
+  $("grid").replaceChildren(
+    ...loaded.slice(0, visible).map((c) => card(c, view === "research")),
+  );
+  $("more").hidden = visible >= total;
+  document
+    .querySelectorAll("[data-view]")
+    .forEach((b) => b.setAttribute("aria-pressed", b.dataset.view === view));
+}
+let visible = 0;
+async function more() {
+  if (fetching || visible >= total) return;
+  fetching = true;
+  try {
+    if (catalogMode && visible >= loaded.length) {
+      const p = new URLSearchParams(params);
+      p.set("nsfw", contentParams().get("nsfw"));
+      p.set("offset", loaded.length);
+      p.set("version", version);
+      const d = await json("/api/catalog?" + p);
+      loaded.push(...d.results);
+    }
+    const start = visible;
+    visible = Math.min(loaded.length, visible + 48);
+    $("grid").append(
+      ...loaded.slice(start, visible).map((c) => card(c, view === "research")),
+    );
+    $("more").hidden = visible >= total;
+  } catch (e) {
+    failure(e);
+  } finally {
+    fetching = false;
+  }
+}
+function detach() {
+  generation++;
+  if (token)
+    fetch("/api/search/" + token, { method: "DELETE", keepalive: true }).catch(
+      () => {},
+    );
+  token = null;
+  $("cancel").hidden = true;
+}
+function failure(e) {
+  if (e.name === "AbortError") return;
+  $("feature").classList.remove("skeleton");
+  $("status").replaceChildren(
+    el("span", e.message + " "),
+    button("Retry", () => {
+      const url = new URL(location.href);
+      url.searchParams.delete("version");
+      location.assign(url);
+    }),
+  );
+}
+async function results() {
+  $("results").hidden = false;
+  let data;
+  const p = new URLSearchParams(params);
+  if (!p.has("nsfw")) p.set("nsfw", contentParams().get("nsfw"));
+  const id = generation;
+  if (catalogMode) {
+    try {
+      data = await json("/api/catalog?" + p);
+    } catch (error) {
+      if (!p.has("version") || error.status !== 410) throw error;
+      p.delete("version");
+      data = await json("/api/catalog?" + p);
+    }
+  } else {
+    data = await json("/api/search?" + p, { method: "POST" });
+    if (id !== generation) {
+      if (data.token)
+        fetch("/api/search/" + data.token, {
+          method: "DELETE",
+          keepalive: true,
+        });
+      return;
+    }
+    if (data.token) {
+      token = data.token;
+      $("cancel").hidden = false;
+      while (id === generation) {
+        data = await json("/api/search/" + token);
+        if (id !== generation) return;
+        if (data.state === "completed") break;
+        if (["expired", "failed", "cancelled"].includes(data.state))
+          throw new Error(data.error || "Search " + data.state);
+        $("status").textContent =
+          data.state === "queued"
+            ? "Queued · position " + data.position
+            : data.state === "cooldown"
+              ? "Chub cooldown · " + data.retry_after + "s"
+              : "Searching · " +
+                data.pages +
+                " of " +
+                data.total_pages +
+                " pages";
+        await new Promise((resolve) =>
+          setTimeout(resolve, data.state === "queued" ? 1800 : 1000),
+        );
+      }
+      if (id !== generation) return;
+      detach();
+    }
+  }
+  version = data.version;
+  loaded = data.results;
+  total = data.total;
+  visible = Math.min(48, loaded.length);
+  $("source").textContent = catalogMode
+    ? "Discovery catalog"
+    : data.source || "Chub search";
+  $("title").textContent =
+    data.title ||
+    (params.get("query")
+      ? "Results for “" + params.get("query") + "”"
+      : "Search results");
+  $("stats").textContent =
+    total +
+    " cards · " +
+    (catalogMode
+      ? "Catalog-relative scores"
+      : data.pool_size_raw +
+        " pool entries · " +
+        data.pool_size_unique +
+        " unique · Search-relative scores") +
+    (data.stale ? " · Stale cache" : "");
+  if (catalogMode) {
+    const p = new URLSearchParams(params);
+    for (const k of ["row", "source", "version"]) p.delete(k);
+    $("stats").append(" · ", link("Search all Chub ↗", searchURL(p)));
+  }
+  $("status").textContent = total
+    ? ""
+    : "No matching cards. Try removing a filter or searching a different tag.";
+  renderGrid();
+}
+for (const b of document.querySelectorAll("[data-view]"))
+  b.onclick = () => {
+    view = b.dataset.view;
+    localStorage.setItem("gem-view", view);
+    renderGrid();
+  };
+function fill() {
+  for (const field of [...form.elements, ...advanced.elements]) {
+    if (field.name)
+      field.value =
+        params.get(field.name) ??
+        (field.name === "nsfw"
+          ? contentParams().get("nsfw")
+          : field.name === "inclusive_or"
+            ? "true"
+            : "");
+  }
+}
+fill();
+function navigate(p) {
+  p.delete("version");
+  p.delete("offset");
+  location.assign(searchURL(p));
+}
+form.onsubmit = (e) => {
+  e.preventDefault();
+  const p = new URLSearchParams(params);
+  for (const [k, v] of new FormData(form)) v ? p.set(k, v) : p.delete(k);
+  p.set("nsfw", contentParams().get("nsfw"));
+  navigate(p);
+};
+$("filters").onclick = () => {
+  fill();
+  $("drawer").showModal();
+};
+$("close").onclick = () => $("drawer").close();
+advanced.onsubmit = (e) => {
+  e.preventDefault();
+  const p = new URLSearchParams(params);
+  for (const [k, v] of [...new FormData(form), ...new FormData(advanced)])
+    v ? p.set(k, v) : p.delete(k);
+  localStorage.setItem("gem-content", p.get("nsfw"));
+  if (
+    home &&
+    !p.get("query") &&
+    !p.get("topics") &&
+    !p.get("exclude_tags") &&
+    ![...p.keys()].some((k) => k.startsWith("min_") || k.startsWith("max_"))
+  )
+    location.assign("/?nsfw=" + p.get("nsfw"));
+  else navigate(p);
+};
+const labelFor = {
+  min_favs: "Favorites ≥ ",
+  min_chats: "Chats ≥ ",
+  min_msgs: "Messages ≥ ",
+  min_days_ago: "Days ≥ ",
+  max_days_ago: "Days ≤ ",
+  query: "",
+  sort: "Sort · ",
+  nsfw: "Content · ",
+  inclusive_or: "Tag matching · ",
+};
+for (const [k, v] of params) {
+  if (
+    ["source", "row", "version", "offset"].includes(k) ||
+    !v ||
+    (["nsfw", "inclusive_or"].includes(k) && v === "true")
+  )
+    continue;
+  const list = ["topics", "exclude_tags"].includes(k);
+  for (const value of list
+    ? v
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [v]) {
+    const name = list
+      ? (k === "topics" ? "+ " : "− ") + value
+      : (labelFor[k] || "") +
+        ({ nsfw: "Safe", inclusive_or: "All" }[k] || value);
+    $("chips").append(
+      button(
+        name + " ×",
+        () => {
+          const p = new URLSearchParams(params);
+          p.delete(k);
+          if (list) {
+            const rest = v.split(",").filter((t) => t.trim() !== value);
+            if (rest.length) p.set(k, rest.join(","));
+          }
+          if (k === "nsfw") {
+            p.set("nsfw", "true");
+            localStorage.setItem("gem-content", "true");
+          }
+          navigate(p);
+        },
+        "chip",
+      ),
+    );
+  }
+}
+if ($("chips").childElementCount) {
+  const clean = contentParams();
+  for (const k of ["source", "row"])
+    if (params.has(k)) clean.set(k, params.get(k));
+  $("chips").append(link("Clear all", searchURL(clean), "tag"));
+}
+$("more").onclick = more;
+new IntersectionObserver(
+  (entries) => {
+    if (entries[0].isIntersecting) more();
+  },
+  { rootMargin: "160px" },
+).observe($("more"));
+$("cancel").onclick = () => {
+  detach();
+  $("feature").classList.remove("skeleton");
+  $("status").replaceChildren(
+    "Search cancelled. ",
+    button("Retry", () => location.reload()),
+  );
+};
+window.addEventListener("pagehide", () => {
+  history.replaceState({ scroll: window.scrollY, count: visible }, "");
+  detach();
+  controller.abort();
+});
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted) controller = new AbortController();
+  if (e.persisted && !home && !loaded.length) location.reload();
+});
+$("feature").classList.add("skeleton");
+(home ? discover() : results())
+  .catch((e) => {
+    detach();
+    failure(e);
+  })
+  .finally(async () => {
+    $("feature").classList.remove("skeleton");
+    const saved = history.state;
+    if (
+      saved &&
+      performance.getEntriesByType("navigation")[0]?.type === "back_forward"
+    ) {
+      while (visible < Math.min(saved.count, total)) {
+        const before = visible;
+        await more();
+        if (before === visible) break;
+      }
+      window.scrollTo(0, saved.scroll);
+    }
+  });
