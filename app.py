@@ -10,7 +10,7 @@ import threading
 import requests
 from xml.sax.saxutils import escape as xml_escape
 from functools import wraps
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from flask import Flask, render_template, request, jsonify, Response
 from datetime import datetime, timezone
@@ -49,6 +49,8 @@ SHOWCASE_FETCH_LIMIT = 60
 SHOWCASE_MIN_CHATS = 5
 SHOWCASE_MIN_MESSAGES = 20
 SHOWCASE_CARDS_PER_TOPIC = 10
+AUTHOR_MIN_CARDS = 4  # catalog cards an author needs for the Authors row
+AUTHOR_EXCLUDED = {'anonymous'}
 
 # Caching
 SHOWCASE_CACHE_TTL = 86400  # 24 hours, in seconds
@@ -63,6 +65,7 @@ TOPICS_MAX_LENGTH = 500
 EXCLUDE_TAGS_MAX_LENGTH = 500
 MAX_COUNT_FILTER = 999999
 MAX_CARD_AGE_DAYS = 36500
+USERNAME_MAX_LENGTH = 100
 RSS_MIN_GEM_SCORE = 0
 RSS_MAX_ITEMS = 50
 RSS_TTL_MINUTES = 60
@@ -260,7 +263,7 @@ def calculate_gem_scores(cards):
 
 
 def fetch_chub_page(query, api_page, sort_by, nsfw, headers, topics='', inclusive_or=True,
-                    min_days_ago=None, max_days_ago=None, deadline=None):
+                    min_days_ago=None, max_days_ago=None, deadline=None, username=''):
     url = "https://api.chub.ai/search"
     params = {
         'search': query,
@@ -279,6 +282,8 @@ def fetch_chub_page(query, api_page, sort_by, nsfw, headers, topics='', inclusiv
         params['min_days_ago'] = str(min_days_ago)
     if max_days_ago is not None:
         params['max_days_ago'] = str(max_days_ago)
+    if username:
+        params['username'] = username  # only this author's cards
     response = gate.request(
         lambda left: requests.get(url, params=params, headers=headers,
                                   timeout=(min(left, API_CONNECT_TIMEOUT_SECONDS), min(left, SEARCH_READ_TIMEOUT_SECONDS))),
@@ -553,9 +558,12 @@ def parameters():
             return None
     min_days_ago = parse_days('min_days_ago')
     max_days_ago = parse_days('max_days_ago')
+    username = request.args.get('username', '').strip()[:USERNAME_MAX_LENGTH]
+    if not all(ch.isalnum() or ch in '_-.' for ch in username):
+        username = ''
 
     topics = ','.join(sorted({t.strip().lower() for t in topics.split(',') if t.strip()}))
-    return (query.lower().strip(), topics.lower().strip(), inclusive_or, min_favs, min_chats, min_msgs, nsfw, frozenset(exclude_set), min_days_ago, max_days_ago), sort_strategy
+    return (query.lower().strip(), topics.lower().strip(), inclusive_or, min_favs, min_chats, min_msgs, nsfw, frozenset(exclude_set), min_days_ago, max_days_ago, username), sort_strategy
 
 def cached_entry(key, ttl):
     with _search_lock:
@@ -569,7 +577,7 @@ def execute(job):
     cached = cached_entry(cache_key, SEARCH_CACHE_TTL)
     if cached:
         return cached
-    query, topics, inclusive_or, min_favs, min_chats, min_msgs, nsfw, exclude_set, min_days_ago, max_days_ago = cache_key
+    query, topics, inclusive_or, min_favs, min_chats, min_msgs, nsfw, exclude_set, min_days_ago, max_days_ago, username = cache_key
     now = time.time()
     try:
         headers = {
@@ -588,7 +596,7 @@ def execute(job):
 
         with ThreadPoolExecutor(max_workers=SEARCH_FETCH_WORKERS) as executor:
             futures = {
-                executor.submit(fetch_chub_page, query, pg, sort_by, nsfw, headers, topics, inclusive_or, min_days_ago, max_days_ago, job.deadline): (sort_by, pg)
+                executor.submit(fetch_chub_page, query, pg, sort_by, nsfw, headers, topics, inclusive_or, min_days_ago, max_days_ago, job.deadline, username): (sort_by, pg)
                 for sort_by, pg in jobs
             }
             for future in as_completed(futures):
@@ -732,13 +740,51 @@ def topic_key(topic):
     return (topic.get('query', '').lower().strip(), tags, not topic.get('exclusive'),
             topic.get('min_favs', 0), SHOWCASE_MIN_CHATS, SHOWCASE_MIN_MESSAGES, True,
             frozenset(t.lower().strip() for t in topic.get('exclude_tags', []) if t.strip()),
-            None, None)
+            None, None, '')
 
 
 def discovery_searches():
     """Every landing-page discovery search: the catalog-wide pool, then each topic row."""
-    return [(DISCOVERY_CATALOG_ROW, ('', '', True, 0, 0, 0, True, frozenset(), None, None)),
+    return [(DISCOVERY_CATALOG_ROW, ('', '', True, 0, 0, 0, True, frozenset(), None, None, '')),
             *((row, topic_key(topic)) for row, topic in topic_rows())]
+
+
+def rate_authors(cards):
+    """Authors row: each author's catalog cards summed, then scored like one card.
+
+    Totals of favorites, chats, messages and downloads go through the card
+    smoothing formulas; medians come from the pool of eligible authors.
+    """
+    groups = defaultdict(list)
+    for c in cards:
+        name = (c.get('author') or '').strip()
+        if name and name.casefold() not in AUTHOR_EXCLUDED:
+            groups[name.casefold()].append(c)
+    authors = []
+    for own in groups.values():
+        if len(own) < AUTHOR_MIN_CARDS:
+            continue
+        top = max(own, key=lambda c: c.get('gem_score', 0))
+        totals = {k: sum(c.get(k) or 0 for c in own) for k in ('favorites', 'chats', 'messages', 'downloads')}
+        tag_counts = Counter(t for c in own for t in c.get('topics', []))
+        authors.append({
+            'kind': 'author',
+            'author': top['author'],
+            'name': top['author'],
+            'author_path': top['author'],
+            'avatar_url': top.get('avatar_url', ''),
+            'nsfw': top.get('nsfw'),
+            'card_count': len(own),
+            'topics': [t for t, _ in tag_counts.most_common(4)],
+            **totals,
+            'smoothed_depth': calculate_smoothed_depth(totals['messages'], totals['chats']),
+            'smoothed_conversion': calculate_smoothed_conversion(
+                totals['favorites'], totals['chats'], totals['downloads']),
+        })
+    calculate_gem_scores(authors)
+    for a in authors:
+        a['rarity'] = rarity(a)
+    return authors
 
 
 def favorite_confidence(card):
@@ -747,7 +793,7 @@ def favorite_confidence(card):
 
 
 catalog = Catalog(score_catalog, rarity, topic_rows, (SHOWCASE_MIN_CHATS, SHOWCASE_MIN_MESSAGES),
-                  discovery_searches, favorite_confidence)
+                  discovery_searches, favorite_confidence, rate_authors)
 scheduler = Scheduler(execute)
 gate = UpstreamGate()
 refresher = Refresher(scheduler, catalog, discovery_searches, SEARCH_CACHE_TTL, app.logger)
@@ -782,7 +828,7 @@ def catalog_results():
     if "row" in request.args and not row:
         return jsonify(error="Unknown discovery row."), 404
     pool = row["cards"] if row else snap["cards"]
-    has_filters = any((key[0], key[1], *key[3:6], key[7], key[8] is not None, key[9] is not None))
+    has_filters = any((key[0], key[1], *key[3:6], key[7], key[8] is not None, key[9] is not None, key[10]))
     cards = [c for c in pool if matches(c, key)] if has_filters else pool
     if "sort" in request.args:
         cards = sorted(cards,key=SORT_KEYS[sort], reverse=True)

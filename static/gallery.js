@@ -97,7 +97,37 @@ function badge(c) {
   b.setAttribute("aria-label", c.rarity);
   return [b];
 }
+function authorSearch(name) {
+  const p = contentParams();
+  p.set("username", name);
+  return searchURL(p);
+}
+function authorCard(c) {
+  // An author tile: their best card's art, combined stats; opens their search.
+  const a = link("", authorSearch(c.author), "card author");
+  a.dataset.rarity = c.rarity;
+  a.title = "Search all cards by @" + c.author;
+  const figure = el("div", undefined, "art"),
+    gem = el("span", "◆ " + c.gem_score.toFixed(1), "gem");
+  gem.title = "Author Gem Score";
+  figure.append(art(c), gem, ...badge(c));
+  const signals = el("div", undefined, "metrics");
+  signals.append(
+    el("span", "Depth " + c.smoothed_depth.toFixed(1), "depth"),
+    el("span", "Conv " + Math.round(c.smoothed_conversion * 100) + "%", "conv"),
+  );
+  const info = el("div", undefined, "info");
+  info.append(
+    el("strong", "@" + c.author),
+    el("div", c.card_count + " cards in catalog", "by"),
+    signals,
+    stats({ ...c, days_old: null }),
+  );
+  a.append(figure, info);
+  return a;
+}
 function card(c, research) {
+  if (c.kind === "author") return authorCard(c);
   const a = link("", chub(c), "card");
   a.dataset.rarity = c.rarity;
   const figure = el("div", undefined, "art"),
@@ -296,7 +326,9 @@ async function discover() {
       );
       actions.append(b);
     }
-    actions.append(link("See all →", related("row", row.id)));
+    // Authors have no full list yet: their tiles open each author's search.
+    if (row.id !== "authors")
+      actions.append(link("See all →", related("row", row.id)));
     head.append(label, actions);
     row.cards.forEach((c) => track.append(card(c, false)));
     rail.append(head, track);
@@ -431,9 +463,11 @@ async function results() {
     : data.source || "Chub search";
   $("title").textContent =
     data.title ||
-    (params.get("query")
-      ? "Results for “" + params.get("query") + "”"
-      : "Search results");
+    (params.get("username")
+      ? "Cards by @" + params.get("username")
+      : params.get("query")
+        ? "Results for “" + params.get("query") + "”"
+        : "Search results");
   $("stats").textContent =
     total +
     " cards · " +
@@ -510,6 +544,7 @@ const labelFor = {
   min_favs: "Favorites ≥ ",
   min_chats: "Chats ≥ ",
   min_msgs: "Messages ≥ ",
+  username: "@",
   min_days_ago: "Days ≥ ",
   max_days_ago: "Days ≤ ",
   query: "",
