@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from flask import Flask, render_template, request, jsonify, Response
 from datetime import datetime, timezone
 from discovery import Catalog, Refresher, conversion_confidence, matches, public
-from search_queue import Busy, Scheduler, UpstreamGate, setting
+from search_queue import Blocked, Busy, Scheduler, UpstreamGate, setting
 
 # ─── Tunable constants ───
 # Keep operational and display settings here. Durations include their units.
@@ -703,10 +703,14 @@ def execute(job):
         except Exception:
             app.logger.exception("Discovery ingestion failed")
         return new_entry
-    except Exception:
+    except Exception as exc:
         stale = cached_entry(cache_key, SEARCH_CACHE_TTL * SEARCH_CACHE_STALE_TTL_MULTIPLIER)
         if stale:
             return {**stale, "stale": True}
+        if isinstance(exc, Blocked):
+            raise RuntimeError(str(exc)) from None
+        if gate.cooldown():
+            raise RuntimeError(str(gate.blocked(gate.cooldown()))) from None
         raise RuntimeError("Chub search could not complete. Please retry later.") from None
 
 
@@ -800,7 +804,8 @@ catalog = Catalog(score_catalog, rarity, topic_rows, (SHOWCASE_MIN_CHATS, SHOWCA
                   discovery_searches, favorite_confidence, rate_authors)
 scheduler = Scheduler(execute)
 gate = UpstreamGate()
-refresher = Refresher(scheduler, catalog, discovery_searches, SEARCH_CACHE_TTL, app.logger)
+refresher = Refresher(scheduler, catalog, discovery_searches, SEARCH_CACHE_TTL, app.logger,
+                      cooldown=gate.cooldown)
 
 
 def start_discovery_refresh():

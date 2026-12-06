@@ -21,6 +21,10 @@ class Busy(Exception):
     pass
 
 
+class Blocked(RuntimeError):
+    """Chub (or Cloudflare in front of it) is refusing requests; we are cooling down."""
+
+
 @dataclass(eq=False)
 class Job:
     key: tuple
@@ -121,12 +125,39 @@ class Scheduler:
 
 
 class UpstreamGate:
+    """Every Chub request goes through here: a concurrency limit, a minimum
+    gap between request starts, and a shared pause after throttling or a block."""
+
     def __init__(self):
         self.slots = threading.BoundedSemaphore(setting("UPSTREAM_WORKERS", 8))
         self.lock = threading.Lock()
         self.until = self.next_start = 0
         self.events = 0
         self.retries = setting("RETRIES", 2, 0)
+        # At most one request start per interval across all searches.
+        self.interval = setting("UPSTREAM_INTERVAL_MS", 500, 0) / 1000
+        # A block (403 or a Cloudflare challenge) pauses all upstream traffic,
+        # doubling on consecutive blocks until a request succeeds again.
+        self.ban_base = setting("BAN_COOLDOWN", 900)
+        self.ban_max = setting("BAN_COOLDOWN_MAX", 14400)
+        self.bans = 0
+
+    def cooldown(self):
+        """Seconds until upstream requests may start again after a pause."""
+        with self.lock:
+            return max(0.0, self.until - time.monotonic())
+
+    def blocked(self, wait):
+        minutes = max(1, math.ceil(wait / 60))
+        return Blocked(
+            f"Chub is limiting our requests. Searches resume in about {minutes} min."
+        )
+
+    def is_block(self, response):
+        mitigated = getattr(response, "headers", {}).get("cf-mitigated")
+        return response.status_code == 403 or (
+            isinstance(mitigated, str) and bool(mitigated)
+        )
 
     def retry_delay(self, header, attempt):
         try:
@@ -153,17 +184,27 @@ class UpstreamGate:
                     with self.lock:
                         delay = max(self.until, self.next_start) - now
                         if now + max(0, delay) >= deadline:
+                            if self.until > now:
+                                raise self.blocked(self.until - now)
                             raise TimeoutError(
                                 "Search time budget exhausted. Try again later."
                             )
                         if delay <= 0:
-                            if now < self.until + 2:
-                                self.next_start = now + 0.15
+                            self.next_start = now + self.interval
                             break
                     time.sleep(min(delay, 1))
                 response = send(deadline - now)
+                if self.is_block(response):
+                    with self.lock:
+                        pause = min(self.ban_max, self.ban_base * 2**self.bans)
+                        self.bans += 1
+                        self.until = max(self.until, time.monotonic() + pause)
+                        self.events += 1
+                    raise self.blocked(pause)
                 if response.status_code != 429:
                     response.raise_for_status()
+                    with self.lock:
+                        self.bans = 0
                     return response
                 pause = self.retry_delay(response.headers.get("Retry-After"), attempt)
                 with self.lock:
