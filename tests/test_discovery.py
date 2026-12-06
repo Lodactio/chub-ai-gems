@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 os.environ["GEMS_DISCOVERY_REFRESH"] = "false"  # tests drive refreshes themselves
 import app
-from search_queue import Scheduler, Busy, UpstreamGate
+from search_queue import Scheduler, Busy, Blocked, UpstreamGate
 from discovery import Refresher
 
 
@@ -33,6 +33,16 @@ def fixture(name="Card", days=7, topics=("rpg",), **overrides):
         ),
         **overrides,
     )
+
+
+def drain(refresher):
+    """Run the refresher until nothing is due (ignoring its spacing)."""
+    wake = None
+    for _ in range(100):
+        if not refresher.due()[0]:
+            break
+        wake = refresher.run_once()
+    return wake
 
 
 class CatalogTests(unittest.TestCase):
@@ -337,13 +347,14 @@ class CatalogTests(unittest.TestCase):
         )
         pages = len(app.SORT_STRATEGIES) * app.PAGES_PER_SORT
         with patch.object(app, "fetch_chub_page", return_value=[node]) as fetch:
-            wake = refresher.run_once()
+            drain(refresher)
+            wake = refresher.due()[1]
             self.assertEqual(fetch.call_count, len(searches) * pages)
             self.assertEqual(set(self.cat.refreshed()), {row for row, _ in searches})
             self.assertGreater(wake, time.time() + app.SEARCH_CACHE_TTL - 60)
             rows = {r["id"]: r for r in self.client.get("/api/discovery").json["rows"]}
             self.assertEqual([c["name"] for c in rows["rpg"]["cards"]], ["One"])
-            refresher.run_once()
+            drain(refresher)
             self.assertEqual(fetch.call_count, len(searches) * pages)
             app._search_cache.clear()
             with patch.object(
@@ -352,7 +363,7 @@ class CatalogTests(unittest.TestCase):
                 "discovery.time.time",
                 return_value=time.time() + app.SEARCH_CACHE_TTL,
             ):
-                refresher.run_once()
+                drain(refresher)
             self.assertEqual(fetch.call_count, 2 * len(searches) * pages)
 
     def test_scoring_version_change_requeues_discovery(self):
@@ -372,11 +383,43 @@ class CatalogTests(unittest.TestCase):
             app.scheduler, self.cat, app.discovery_searches, app.SEARCH_CACHE_TTL
         )
         with patch.object(app, "fetch_chub_page", side_effect=RuntimeError("down")):
-            wake = refresher.run_once()
+            drain(refresher)
+            wake = refresher.due()[1]
         self.assertFalse(self.cat.refreshed())
         self.assertEqual(set(refresher.failed), {r for r, _ in app.discovery_searches()})
         self.assertLessEqual(wake, time.time() + refresher.retry_after)
         self.assertEqual(refresher.due()[0], [])
+
+    def test_refresher_spaces_searches_and_waits_out_cooldown(self):
+        pause = [600]
+        refresher = Refresher(
+            app.scheduler, self.cat, app.discovery_searches, app.SEARCH_CACHE_TTL,
+            cooldown=lambda: pause[0],
+        )
+        with patch.object(app, "fetch_chub_page", return_value=[]) as fetch:
+            wake = refresher.run_once()
+            self.assertEqual(fetch.call_count, 0)
+            self.assertGreaterEqual(wake, time.time() + 590)
+            pause[0] = 0
+            wake = refresher.run_once()
+        self.assertEqual(fetch.call_count, app.PAGES_PER_SORT * len(app.SORT_STRATEGIES))
+        self.assertTrue(refresher.due()[0])
+        self.assertGreaterEqual(wake, time.time() + refresher.spacing - 5)
+
+    def test_refresher_failures_back_off_exponentially(self):
+        refresher = Refresher(
+            app.scheduler, self.cat, app.discovery_searches, app.SEARCH_CACHE_TTL
+        )
+        row = app.discovery_searches()[0][0]
+        delays = []
+        with patch.object(app, "fetch_chub_page", side_effect=RuntimeError("down")):
+            for _ in range(3):
+                refresher.failed.clear()
+                before = time.time()
+                refresher.run_once()
+                delays.append(refresher.failed[row] - before)
+        self.assertAlmostEqual(delays[1], 2 * delays[0], delta=2)
+        self.assertAlmostEqual(delays[2], 4 * delays[0], delta=2)
 
     def test_only_newest_snapshots_are_kept(self):
         self.cat.ingest([fixture()], time.time())
@@ -585,9 +628,41 @@ class SchedulerTests(unittest.TestCase):
         self.assertGreaterEqual(time.monotonic() - start, 0.05)
         self.assertEqual(g.events, 1)
         g.until = time.monotonic() + 5
-        with self.assertRaises(TimeoutError):
+        with self.assertRaises(Blocked):
             g.request(send, time.monotonic() + 1)
         self.assertEqual(send.call_count, 2)
+
+    def test_requests_are_spaced_by_interval(self):
+        g = UpstreamGate()
+        g.interval = 0.05
+        send = Mock(return_value=Mock(status_code=200, headers={}))
+        start = time.monotonic()
+        for _ in range(3):
+            g.request(send, start + 2)
+        self.assertGreaterEqual(time.monotonic() - start, 0.1)
+
+    def test_ban_pauses_all_requests_and_doubles(self):
+        g = UpstreamGate()
+        g.interval = 0
+        banned = Mock(status_code=403, headers={})
+        challenge = Mock(status_code=200, headers={"cf-mitigated": "challenge"})
+        send = Mock(side_effect=[banned])
+        with self.assertRaises(Blocked):
+            g.request(send, time.monotonic() + 5)
+        self.assertAlmostEqual(g.cooldown(), g.ban_base, delta=5)
+        with self.assertRaises(Blocked):
+            g.request(send, time.monotonic() + 5)
+        self.assertEqual(send.call_count, 1)  # no request while banned
+        g.until = 0
+        send = Mock(side_effect=[challenge])
+        with self.assertRaises(Blocked):
+            g.request(send, time.monotonic() + 5)
+        self.assertAlmostEqual(g.cooldown(), 2 * g.ban_base, delta=5)
+        g.until = 0
+        g.request(Mock(return_value=Mock(status_code=200, headers={})), time.monotonic() + 5)
+        self.assertEqual(g.bans, 0)
+        g.bans = 30
+        self.assertEqual(min(g.ban_max, g.ban_base * 2**g.bans), g.ban_max)
 
 
 if __name__ == "__main__":

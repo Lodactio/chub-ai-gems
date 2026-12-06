@@ -529,9 +529,12 @@ class Refresher:
     At launch, and again whenever a row's recorded search outlives the search
     cache TTL, the row's full search is queued through the shared scheduler one
     at a time, so user searches keep their FIFO place and the queue keeps room.
+    Searches are spaced out (GEMS_DISCOVERY_SPACING) instead of run back to back,
+    failures back off exponentially, and nothing is queued while upstream
+    traffic is paused.
     """
 
-    def __init__(self, scheduler, catalog, searches, ttl, log=None):
+    def __init__(self, scheduler, catalog, searches, ttl, log=None, cooldown=None):
         self.scheduler, self.catalog, self.searches, self.ttl = (
             scheduler,
             catalog,
@@ -543,7 +546,12 @@ class Refresher:
         self.thread = None
         self.lock = threading.Lock()
         self.retry_after = setting("DISCOVERY_RETRY", 300)
+        self.retry_max = setting("DISCOVERY_RETRY_MAX", 21600)
+        self.spacing = setting("DISCOVERY_SPACING", 240, 0)
+        # Seconds until upstream requests may start again (0 when they may).
+        self.cooldown = cooldown or (lambda: 0)
         self.failed = {}
+        self.failures = {}
         self.current = None
 
     def start(self):
@@ -594,24 +602,30 @@ class Refresher:
             s.detach(token)
 
     def run_once(self):
-        """Resolve every due row; returns when the next one falls due."""
+        """Resolve the first due row; returns when to run again."""
+        pause = self.cooldown()
+        if pause > 0:
+            return time.time() + pause
         pending, wake = self.due()
-        for row, key in pending:
-            try:
-                ok = self.resolve(row, key)
-            except Exception:
-                ok = False
-                if self.log:
-                    self.log.exception("Discovery refresh for %s failed", row)
-            if ok:
-                self.failed.pop(row, None)
-            else:
-                self.failed[row] = time.time() + self.retry_after
         if not pending:
             return wake
+        row, key = pending[0]
+        try:
+            ok = self.resolve(row, key)
+        except Exception:
+            ok = False
+            if self.log:
+                self.log.exception("Discovery refresh for %s failed", row)
+        if ok:
+            self.failed.pop(row, None)
+            self.failures.pop(row, None)
+        else:
+            n = self.failures[row] = self.failures.get(row, 0) + 1
+            delay = min(self.retry_max, self.retry_after * 2 ** (n - 1))
+            self.failed[row] = time.time() + delay
         # A reused cache entry can expire sooner than a fresh search would.
         pending, wake = self.due()
-        return time.time() if pending else wake
+        return time.time() + self.spacing if pending else wake
 
     def loop(self):
         while True:
