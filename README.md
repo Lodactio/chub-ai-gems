@@ -88,7 +88,6 @@ Min/Max Days filter on card **creation date** and are applied server-side by the
 - Click the **💎 Chub AI Gems** title to reset to defaults
 - Choose **See all** on a discovery row to browse its full catalog ranking
 - Choose a **tag** beneath the hero to browse matching catalog cards
-- Set all minimums to **0** for hidden gems discovery mode
 
 ## How Scoring Works
 
@@ -134,6 +133,8 @@ SQLite initializes the schema on first read or write. Mount the directory contai
 | GEMS_SNAPSHOTS_KEPT | 2 | Catalog snapshots kept per content setting (each is a full catalog copy) |
 
 The asynchronous UI submits `POST /api/search`, polls its returned bearer token at `GET /api/search/<token>`, and detaches with DELETE. Fresh hits bypass scheduling. Equivalent misses share one job and can use different display sorts. Legacy `GET /api/query` waits on the same scheduler. `GET /api/queue` exposes aggregate counts and each discovery search's refresh and expiry times. A 429 pauses upstream dispatch across jobs and legacy showcase requests. On a page failure, a previous complete result within the stale window may be returned with `stale: true`. No partial search enters the cache. RSS and showcase endpoints remain available.
+
+A search walks each sort's pages in order and stops when the results run out: an empty page ends a sort, and so does a short page when Chub's match count (`data.count`) agrees it was the last. A search matching 250 cards sends about 12 requests instead of 72. When Chub refuses a request (403, a Cloudflare challenge, 429 or another error), the `gems.upstream` logger writes a warning with the status, the `server`, `cf-mitigated`, `cf-ray`, `retry-after` and `content-type` headers, a 200-character body excerpt and the number of Chub requests started in the last 60 seconds, so a block can be told apart from a rate limit or an origin error. The legacy `/api/showcase` and `/rss` data does not cache failed topics for 24 hours: if any topic fails it retries in 5 minutes, and if every topic fails the previous data is kept.
 
 Catalog snapshots refresh after writes on a bounded cadence. Only the newest `GEMS_SNAPSHOTS_KEPT` per content setting are kept, and none for more than 15 minutes; scrolling past an evicted snapshot continues from the current one. Old shared row URLs can open the current snapshot. `/api/discovery` returns bounded previews. `/api/catalog` accepts a row, filters, snapshot version and offset. Each page returns at most 60 cards.
 
