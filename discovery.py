@@ -121,7 +121,8 @@ def public(card):
 
 class Catalog:
     def __init__(
-        self, score, rarity, topics, minima, searches=None, confidence=None, authors=None
+        self, score, rarity, topics, minima, searches=None, confidence=None, authors=None,
+        path=None,
     ):
         self.score, self.rarity, self.topics, self.minima = (
             score,
@@ -135,7 +136,7 @@ class Catalog:
         self.confidence = confidence or conversion_confidence
         # Optional: rates authors from catalog cards for the Authors row.
         self.authors = authors
-        self.path = Path(os.getenv("GEMS_CATALOG_PATH", "data/discovery.sqlite3"))
+        self.path = Path(path or os.getenv("GEMS_CATALOG_PATH", "data/discovery.sqlite3"))
         self.lock = threading.Lock()
         self.snapshots = {}
         self.revision = 0

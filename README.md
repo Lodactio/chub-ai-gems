@@ -110,6 +110,22 @@ A card with 10,000 favorites but 200,000 chats and 400,000 messages has:
 
 That's thumbnail bait. Gems ranks it lower than a card with 500 favorites, 2,000 chats, and 100,000 messages (depth 50, conversion 25%).
 
+## Card sources
+
+Gems is built to run as your own little card search. Everything that talks to a card site lives in a **source adapter** in `sources/`; the rest — the queue, request pacing and ban cooldowns, merging sort orders, Gem scoring, the discovery catalog and the gallery — works the same for any site. Chub (`sources/chub.py`) is the default and only built-in source.
+
+To search another site, write an adapter:
+
+1. Copy `sources/template.py`. It is a commented, working skeleton for a JSON API.
+2. Fill in the class attributes (`name`, `label`, the site's `sorts`, `page_size`, `max_pages`) and two methods:
+   - `fetch(query, sort, page, deadline, limit=None)` returns one page of raw cards and the site's total match count (or `None`). Send every request through `self.gate.request(...)`, and raise on any failure rather than returning an empty page.
+   - `card(raw, query)` turns one raw card into a Gems card with the keys in `sources.REQUIRED_KEYS`. Report counts the site does not have as 0 and list them in `_missing_counts`.
+3. Run with `GEMS_SOURCE=package.module:ClassName`, or register the class in `sources/__init__.py` and use its `name`.
+
+Each source keeps its own catalog file, request pacing and ban cooldown, and the gallery's links and labels follow the adapter's `label` and each card's `url`. A search queries every sort in `sorts`, walks pages until results run out (see Discovery below), and merges the pools before scoring, so scores stay relative to the search that produced them. The rarity thresholds are tuned for Chub; a site that reports no downloads will show higher conversion, so expect to adjust `SHINY_*` for it. One process searches one source.
+
+Only point an adapter at listings the site allows automated access to, and that work without your login: never put a personal session token or browser cookie (such as Cloudflare's `cf_clearance`) into a server.
+
 ## Discovery and deployment
 
 Run the existing launcher with a single threaded WSGI process. The built-in Gunicorn and Waitress launch configurations use one process. Multiple WSGI processes or replicas have separate queues and must not share an upstream request budget. Worker recycling is disabled so polling traffic cannot interrupt long searches.
@@ -120,7 +136,8 @@ SQLite initializes the schema on first read or write. Mount the directory contai
 
 | Environment setting | Default | Purpose |
 |---|---:|---|
-| GEMS_CATALOG_PATH | data/discovery.sqlite3 | SQLite file |
+| GEMS_SOURCE | chub | Card source adapter: a registered name or `package.module:ClassName` (see [Card sources](#card-sources)) |
+| GEMS_CATALOG_PATH | data/discovery.sqlite3 | SQLite file (`data/discovery-<source>.sqlite3` for sources other than Chub) |
 | GEMS_RETENTION_DAYS | 365 | Retention since last observation |
 | GEMS_ROTATION_SECONDS | 21600 | Stable preview rotation interval |
 | GEMS_BURIED_AUDIENCE | 500 | Maximum chats or downloads for Buried Treasure |

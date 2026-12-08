@@ -11,6 +11,8 @@ os.environ["GEMS_DISCOVERY_REFRESH"] = "false"  # tests drive refreshes themselv
 import app
 from search_queue import Scheduler, Busy, Blocked, UpstreamGate
 from discovery import Refresher
+import sources
+from sources import Query, Source
 
 
 def fixture(name="Card", days=7, topics=("rpg",), **overrides):
@@ -43,6 +45,107 @@ def drain(refresher):
             break
         wake = refresher.run_once()
     return wake
+
+
+class ToySource(Source):
+    """A made-up site with its own field names, two sorts and tiny pages."""
+
+    name, label = "toy", "Toy"
+    sorts = ("hot", "new")
+    page_size, max_pages, showcase_sort = 2, 3, "hot"
+
+    def __init__(self, gate, pages):
+        super().__init__(gate)
+        self.pages = pages  # {(sort, page): [raw cards]}
+        self.calls = []
+
+    def fetch(self, query, sort, page, deadline, limit=None):
+        self.calls.append((query, sort, page))
+        return self.pages.get((sort, page), []), None
+
+    def card(self, raw, query):
+        return {
+            "id": raw["key"], "author_path": "toy/" + raw["key"], "name": raw["title"],
+            "author": raw["by"], "url": "https://toy.example/" + raw["key"],
+            "avatar_url": "", "tagline": "", "created_at": "", "topics": raw["labels"],
+            "favorites": raw["likes"], "chats": raw["chats"], "messages": raw["msgs"],
+            "downloads": 0, "nsfw": None, "is_fork": False, "_missing_counts": ["downloads"],
+        }
+
+
+def toy(key, likes=5, labels=()):
+    return dict(key=key, title=key.title(), by="maker", labels=list(labels),
+                likes=likes, chats=20, msgs=400)
+
+
+class SourceTests(unittest.TestCase):
+    def setUp(self):
+        app._search_cache.clear()
+        app._rate_limits.clear()
+        self.client = app.app.test_client()
+
+    def test_a_new_source_runs_a_full_search(self):
+        pages = {("hot", 1): [toy("a", 9), toy("b")], ("hot", 2): [toy("c", labels=["gore"])],
+                 ("new", 1): [toy("b", labels=["fresh"])]}
+        fake = ToySource(UpstreamGate(label="Toy"), pages)
+        with patch.object(app, "source", fake):
+            data = self.client.get("/api/query?query=Elf&exclude_tags=gore").json
+            # No match count, so each sort stops at its first empty page (or max_pages).
+            self.assertEqual(sorted((s, p) for _, s, p in fake.calls),
+                             [("hot", 1), ("hot", 2), ("hot", 3), ("new", 1), ("new", 2)])
+            self.assertEqual(fake.calls[0][0].text, "elf")
+            by_id = {c["author_path"]: c for c in data["results"]}
+            self.assertEqual(set(by_id), {"toy/a", "toy/b"})  # c excluded by tag
+            self.assertEqual(by_id["toy/b"]["found_in"], ["hot", "new"])
+            self.assertEqual(by_id["toy/b"]["topics"], ["fresh"])
+            self.assertEqual(by_id["toy/a"]["url"], "https://toy.example/a")
+            self.assertGreater(by_id["toy/a"]["gem_score"], 0)
+            self.assertIn('data-source="Toy"', self.client.get("/").get_data(as_text=True))
+            app._search_cache.clear()
+            with patch.object(fake, "fetch", side_effect=RuntimeError("down")):
+                failed = self.client.get("/api/query?query=other")
+            self.assertEqual(failed.status_code, 502)
+            self.assertIn("Toy search could not complete", failed.json["error"])
+
+    def test_load_registered_imported_and_bad_sources(self):
+        gate = UpstreamGate()
+        self.assertEqual(sources.load("chub", gate).name, "chub")
+        self.assertEqual(sources.load("", gate).name, "chub")
+        mine = sources.load("sources.template:MySiteSource", gate)
+        self.assertEqual((mine.name, mine.gate), ("mysite", gate))
+        with self.assertRaises(ValueError):
+            sources.load("nowhere", gate)
+        with self.assertRaises(TypeError):
+            sources.load("sources.base:Query", gate)
+
+    def test_cards_have_every_required_key(self):
+        chub = sources.load("chub", UpstreamGate())
+        raw = dict(id=7, fullPath="Some One/card name", n_favorites=3, nChats=None,
+                   nMessages=40, createdAt="2025-01-01T00:00:00Z", name="Card", topics=None)
+        card = chub.card(raw, Query(nsfw=False))
+        self.assertTrue(set(sources.REQUIRED_KEYS) <= set(card))
+        self.assertEqual(card["url"], "https://chub.ai/characters/Some%20One/card%20name")
+        self.assertEqual((card["author"], card["chats"], card["topics"], card["nsfw"]),
+                         ("Some One", 0, [], False))  # safe-mode search: Chub only sends SFW
+        self.assertEqual(card["_missing_counts"], ["chats", "downloads"])
+        self.assertIsNone(chub.card(dict(name="no path"), Query()))
+        template = sources.load("sources.template:MySiteSource", UpstreamGate())
+        sample = template.card(dict(id="x1", name="X", creator="me", tags=["Elf"],
+                                    stats=dict(likes=2, chats=3)), Query())
+        self.assertTrue(set(sources.REQUIRED_KEYS) <= set(sample))
+        self.assertEqual(sample["_missing_counts"], ["messages", "downloads"])
+
+    def test_chub_sends_query_fields_as_its_parameters(self):
+        chub = sources.load("chub", UpstreamGate())
+        params = chub.params(Query(text="elf", tags=("fantasy", "magic"), match_all=True,
+                                   nsfw=False, min_days_ago=3, max_days_ago=90,
+                                   author="drivai", include_forks=False), "trending", 2, None)
+        self.assertEqual(params, dict(search="elf", first=200, page="2", sort="trending",
+                                      venus="false", asc="false", nsfw="false",
+                                      topics="fantasy,magic", inclusive_or="false",
+                                      min_days_ago="3", max_days_ago="90", username="drivai",
+                                      include_forks="false"))
+        self.assertEqual(chub.params(Query(), "default", 1, 60)["first"], 60)
 
 
 class CatalogTests(unittest.TestCase):
@@ -305,10 +408,10 @@ class CatalogTests(unittest.TestCase):
     def test_username_search_filters_upstream_and_keys_separately(self):
         node = dict(id=1, fullPath="drivai/one", n_favorites=7, nChats=10, nMessages=100,
                     starCount=11, createdAt=fixture()["created_at"], name="One", topics=[])
-        with patch.object(app, "fetch_chub_page", return_value=([node], None)) as fetch:
+        with patch.object(app.source, "fetch", return_value=([node], None)) as fetch:
             data = self.client.get("/api/query?username=Drivai").json
             self.assertEqual(data["total"], 1)
-            self.assertTrue(all(call.args[-1] == "Drivai" for call in fetch.call_args_list))
+            self.assertTrue(all(call.args[0].author == "Drivai" for call in fetch.call_args_list))
             calls = fetch.call_count
             self.client.get("/api/query")  # a plain search is a different cache entry
             self.assertGreater(fetch.call_count, calls)
@@ -317,23 +420,23 @@ class CatalogTests(unittest.TestCase):
         response = Mock(status_code=200)
         response.json.return_value = {"data": {"nodes": []}}
         with patch.object(app.requests, "get", return_value=response) as get:
-            app.fetch_chub_page("", 1, "default", True, {}, username="Drivai")
+            app.source.fetch(Query(author="Drivai"), "default", 1, time.monotonic() + 5)
         self.assertEqual(get.call_args.kwargs["params"]["username"], "Drivai")
 
     def test_search_pages_stop_when_results_run_out(self):
-        per = app.API_PER_PAGE
-        sorts = len(app.SORT_STRATEGIES)
+        per = app.source.page_size
+        sorts = len(app.source.sorts)
 
         def pages(count, sizes):
-            def fetch(query, pg, *args, **kwargs):
+            def fetch(query, sort, pg, deadline, limit=None):
                 size = sizes(pg)
-                nodes = [dict(fullPath=f"u/{kwargs.get('username', '')}{pg}-{i}") for i in range(size)]
+                nodes = [dict(fullPath=f"u/{sort}{pg}-{i}") for i in range(size)]
                 return nodes, count
             return fetch
 
         def run(count, sizes):
             app._search_cache.clear()
-            with patch.object(app, "fetch_chub_page", side_effect=pages(count, sizes)) as fetch:
+            with patch.object(app.source, "fetch", side_effect=pages(count, sizes)) as fetch:
                 with app.app.test_request_context("/api/query?q=x"):
                     key = app.parameters()[0]
                 job = Mock(key=key, deadline=time.monotonic() + 30, completed=0, total=0)
@@ -350,12 +453,12 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(calls, 3 * sorts)
         # A short page in the middle (count says more) does not stop the sort.
         calls, _ = run(3000, lambda pg: 150)
-        self.assertEqual(calls, app.PAGES_PER_SORT * sorts)
+        self.assertEqual(calls, app.source.max_pages * sorts)
         # A short page the count confirms is last ends the sort; a full page never
         # does on the count alone (one extra request is cheaper than a lost page).
         self.assertFalse(app.more_pages(1, [0], 1))
         self.assertTrue(app.more_pages(1, [0] * per, per))
-        self.assertFalse(app.more_pages(app.PAGES_PER_SORT, [0] * per, None))
+        self.assertFalse(app.more_pages(app.source.max_pages, [0] * per, None))
         self.assertTrue(app.more_pages(1, [0] * per, None))
 
     def test_fetch_reports_match_count(self):
@@ -363,10 +466,10 @@ class CatalogTests(unittest.TestCase):
         for count, expected in [(250, 250), ("250", None), (True, None), (-1, None)]:
             response.json.return_value = {"data": {"nodes": [], "count": count}}
             with patch.object(app.requests, "get", return_value=response):
-                self.assertEqual(app.fetch_chub_page("", 1, "default", True, {}), ([], expected))
+                self.assertEqual(app.source.fetch(Query(), "default", 1, time.monotonic() + 5), ([], expected))
         response.json.return_value = {"data": {"nodes": []}}
         with patch.object(app.requests, "get", return_value=response):
-            self.assertEqual(app.fetch_chub_page("", 1, "default", True, {}), ([], None))
+            self.assertEqual(app.source.fetch(Query(), "default", 1, time.monotonic() + 5), ([], None))
 
     def test_showcase_does_not_cache_failed_topics_for_a_day(self):
         topics = len(list(app.topic_rows()))
@@ -391,12 +494,12 @@ class CatalogTests(unittest.TestCase):
             app._showcase_cache = {"data": None, "ts": 0}
 
     def test_search_requests_newest_first_and_distinct_pools(self):
-        self.assertNotIn("n_favorites", app.SORT_STRATEGIES)
-        self.assertIn("last_activity_at", app.SORT_STRATEGIES)
+        self.assertNotIn("n_favorites", app.source.sorts)
+        self.assertIn("last_activity_at", app.source.sorts)
         response = Mock(status_code=200)
         response.json.return_value = {"data": {"nodes": []}}
         with patch.object(app.requests, "get", return_value=response) as get:
-            app.fetch_chub_page("", 1, "created_at", True, {})
+            app.source.fetch(Query(), "created_at", 1, time.monotonic() + 5)
         self.assertEqual(get.call_args.kwargs["params"]["asc"], "false")
 
     def test_refresher_resolves_each_search_and_requeues_on_expiry(self):
@@ -415,8 +518,8 @@ class CatalogTests(unittest.TestCase):
         refresher = Refresher(
             app.scheduler, self.cat, app.discovery_searches, app.SEARCH_CACHE_TTL
         )
-        pages = len(app.SORT_STRATEGIES) * app.PAGES_PER_SORT
-        with patch.object(app, "fetch_chub_page", return_value=([node], None)) as fetch:
+        pages = len(app.source.sorts) * app.source.max_pages
+        with patch.object(app.source, "fetch", return_value=([node], None)) as fetch:
             drain(refresher)
             wake = refresher.due()[1]
             self.assertEqual(fetch.call_count, len(searches) * pages)
@@ -452,7 +555,7 @@ class CatalogTests(unittest.TestCase):
         refresher = Refresher(
             app.scheduler, self.cat, app.discovery_searches, app.SEARCH_CACHE_TTL
         )
-        with patch.object(app, "fetch_chub_page", side_effect=RuntimeError("down")):
+        with patch.object(app.source, "fetch", side_effect=RuntimeError("down")):
             drain(refresher)
             wake = refresher.due()[1]
         self.assertFalse(self.cat.refreshed())
@@ -466,13 +569,13 @@ class CatalogTests(unittest.TestCase):
             app.scheduler, self.cat, app.discovery_searches, app.SEARCH_CACHE_TTL,
             cooldown=lambda: pause[0],
         )
-        with patch.object(app, "fetch_chub_page", return_value=([], None)) as fetch:
+        with patch.object(app.source, "fetch", return_value=([], None)) as fetch:
             wake = refresher.run_once()
             self.assertEqual(fetch.call_count, 0)
             self.assertGreaterEqual(wake, time.time() + 590)
             pause[0] = 0
             wake = refresher.run_once()
-        self.assertEqual(fetch.call_count, len(app.SORT_STRATEGIES))  # empty page 1 ends each sort
+        self.assertEqual(fetch.call_count, len(app.source.sorts))  # empty page 1 ends each sort
         self.assertTrue(refresher.due()[0])
         self.assertGreaterEqual(wake, time.time() + refresher.spacing - 5)
 
@@ -482,7 +585,7 @@ class CatalogTests(unittest.TestCase):
         )
         row = app.discovery_searches()[0][0]
         delays = []
-        with patch.object(app, "fetch_chub_page", side_effect=RuntimeError("down")):
+        with patch.object(app.source, "fetch", side_effect=RuntimeError("down")):
             for _ in range(3):
                 refresher.failed.clear()
                 before = time.time()
@@ -547,10 +650,10 @@ class CatalogTests(unittest.TestCase):
             name="One",
             topics=["rpg"],
         )
-        with patch.object(app, "fetch_chub_page", return_value=([node], None)) as fetch:
+        with patch.object(app.source, "fetch", return_value=([node], None)) as fetch:
             response = self.client.get("/api/query").json
             self.assertEqual(
-                fetch.call_count, len(app.SORT_STRATEGIES) * app.PAGES_PER_SORT
+                fetch.call_count, len(app.source.sorts) * app.source.max_pages
             )
             self.assertEqual(response["pool_size_unique"], 1)
             self.assertAlmostEqual(
@@ -563,11 +666,11 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(len(self.cat.snapshot(True)["cards"]), 1)
             self.client.get("/api/discovery")
             self.assertEqual(
-                fetch.call_count, len(app.SORT_STRATEGIES) * app.PAGES_PER_SORT
+                fetch.call_count, len(app.source.sorts) * app.source.max_pages
             )
 
     def test_failed_page_and_stale_cache(self):
-        with patch.object(app, "fetch_chub_page", side_effect=RuntimeError("upstream")):
+        with patch.object(app.source, "fetch", side_effect=RuntimeError("upstream")):
             self.assertEqual(self.client.get("/api/query").status_code, 502)
             self.assertFalse(app._search_cache)
             with app.app.test_request_context("/api/query"):
@@ -729,7 +832,7 @@ class SchedulerTests(unittest.TestCase):
         with self.assertLogs("gems.upstream", "WARNING") as logs:
             with self.assertRaises(RuntimeError):
                 g.request(Mock(return_value=broken), time.monotonic() + 5)
-        self.assertIn("Chub request failed: 500 body='oops' [2 requests", logs.output[0])
+        self.assertIn("Upstream request failed: 500 body='oops' [2 requests", logs.output[0])
 
     def test_ban_pauses_all_requests_and_doubles(self):
         g = UpstreamGate()
