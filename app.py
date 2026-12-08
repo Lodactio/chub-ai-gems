@@ -11,7 +11,7 @@ import requests
 from xml.sax.saxutils import escape as xml_escape
 from functools import wraps
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from flask import Flask, render_template, request, jsonify, Response
 from datetime import datetime, timezone
 from discovery import Catalog, Refresher, conversion_confidence, matches, public
@@ -54,6 +54,7 @@ AUTHOR_EXCLUDED = {'anonymous'}
 
 # Caching
 SHOWCASE_CACHE_TTL = 86400  # 24 hours, in seconds
+SHOWCASE_RETRY_SECONDS = 300  # retry a showcase refresh this soon when any topic failed
 SEARCH_CACHE_TTL = 86400  # 24 hours, in seconds
 SEARCH_CACHE_MAX = 400  # entries aka full searches, caches X max individual searches
 SEARCH_CACHE_STALE_TTL_MULTIPLIER = 2
@@ -288,10 +289,29 @@ def fetch_chub_page(query, api_page, sort_by, nsfw, headers, topics='', inclusiv
         lambda left: requests.get(url, params=params, headers=headers,
                                   timeout=(min(left, API_CONNECT_TIMEOUT_SECONDS), min(left, SEARCH_READ_TIMEOUT_SECONDS))),
         deadline or time.monotonic() + scheduler.budget)
-    nodes = response.json()["data"]["nodes"]
+    data = response.json()["data"]
+    nodes = data["nodes"]
     if not isinstance(nodes, list):
         raise ValueError("Invalid search response from Chub.")
-    return nodes
+    count = data.get("count")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        count = None  # Chub did not say how many cards match
+    return nodes, count
+
+
+def more_pages(page, nodes, count):
+    """Whether a sort's next page can hold cards (count-based paging, after Reithan's #15).
+
+    Pages are fetched one after another per sort, so a narrow search stops early
+    instead of sending all PAGES_PER_SORT requests. An empty page always ends the
+    sort. A short page ends it only when Chub's match count agrees it was the last,
+    so a short page in the middle of the results cannot cut the pool off.
+    """
+    if page >= PAGES_PER_SORT or not nodes:
+        return False
+    if len(nodes) < API_PER_PAGE and count is not None and page * API_PER_PAGE >= count:
+        return False
+    return True
 
 
 def fetch_showcase_topic(topic, headers):
@@ -322,7 +342,7 @@ def fetch_showcase_topic(topic, headers):
             time.monotonic() + scheduler.budget)
         if r.status_code != 200:
             app.logger.warning(f"Showcase fetch non-200 (topic={topic.get('label')}): {r.status_code}")
-            return []
+            return None  # a failure, not an empty topic: see get_showcase_data
         data = r.json()
         nodes = data.get('data', {}).get('nodes', [])
 
@@ -374,7 +394,7 @@ def fetch_showcase_topic(topic, headers):
         return cards[:SHOWCASE_CARDS_PER_TOPIC]
     except Exception as e:
         app.logger.warning(f"Showcase topic '{topic.get('label')}' failed: {e}")
-        return []
+        return None
 
 
 def get_showcase_data():
@@ -397,6 +417,7 @@ def get_showcase_data():
 
         topics = [t for _, t in topic_rows()]
         result = []
+        failed = 0
         with ThreadPoolExecutor(max_workers=SHOWCASE_FETCH_WORKERS) as executor:
             futures = {
             executor.submit(fetch_showcase_topic, t, headers): t
@@ -405,6 +426,9 @@ def get_showcase_data():
             for future in as_completed(futures):
                 topic = futures[future]
                 cards = future.result()
+                if cards is None:
+                    failed += 1
+                    cards = []
                 result.append({
                     'query': topic['query'],
                     'emoji': topic['emoji'],
@@ -420,7 +444,13 @@ def get_showcase_data():
         order = {t['label']: i for i, t in enumerate(topics)}
         result.sort(key=lambda x: order.get(x['label'], 99))
 
-        _showcase_cache = {'data': result, 'ts': now}
+        # Failed topics are not cached for the full TTL (after Reithan's #9): if every
+        # topic failed, keep serving the previous data; on any failure, retry in
+        # SHOWCASE_RETRY_SECONDS instead of showing empty topics for a day.
+        if failed == len(topics) and _showcase_cache['data']:
+            result = _showcase_cache['data']
+        ts = now if not failed else now - SHOWCASE_CACHE_TTL + SHOWCASE_RETRY_SECONDS
+        _showcase_cache = {'data': result, 'ts': ts}
         return result
 
 
@@ -589,25 +619,36 @@ def execute(job):
         card_map = {}
         total_raw = 0
 
-        jobs = []
-        for sort_by in SORT_STRATEGIES:
-            for pg in range(1, PAGES_PER_SORT + 1):
-                jobs.append((sort_by, pg))
-
+        # Each sort walks its pages in order and stops once the results run out;
+        # the upstream gate, not this pool, sets the request rate.
+        job.total = len(SORT_STRATEGIES) * PAGES_PER_SORT
         with ThreadPoolExecutor(max_workers=SEARCH_FETCH_WORKERS) as executor:
-            futures = {
-                executor.submit(fetch_chub_page, query, pg, sort_by, nsfw, headers, topics, inclusive_or, min_days_ago, max_days_ago, job.deadline, username): (sort_by, pg)
-                for sort_by, pg in jobs
-            }
-            for future in as_completed(futures):
+            futures = {}
+
+            def submit(sort_by, pg):
+                future = executor.submit(fetch_chub_page, query, pg, sort_by, nsfw, headers, topics, inclusive_or, min_days_ago, max_days_ago, job.deadline, username)
+                futures[future] = (sort_by, pg)
+                return future
+
+            pending = {submit(sort_by, 1) for sort_by in SORT_STRATEGIES}
+            ready = []
+            while pending or ready:
+                if not ready:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    ready = list(done)
+                future = ready.pop()
                 sort_by, pg = futures[future]
                 try:
-                    nodes = future.result()
+                    nodes, count = future.result()
                 except Exception:
-                    for pending in futures:
-                        pending.cancel()
+                    for other in futures:
+                        other.cancel()
                     raise
                 job.completed += 1
+                if more_pages(pg, nodes, count):
+                    pending.add(submit(sort_by, pg + 1))
+                else:
+                    job.total -= PAGES_PER_SORT - pg
                 total_raw += len(nodes)
                 for node in nodes:
                     fp = node.get('fullPath', '')
@@ -900,7 +941,7 @@ def search_status(token):
         if subscription is None:
             return jsonify(state="expired",error="Search subscription expired."), 410
         job, sort = subscription
-        status = dict(state=job.state, pages=job.completed, total_pages=len(SORT_STRATEGIES)*PAGES_PER_SORT)
+        status = dict(state=job.state, pages=job.completed, total_pages=job.total or len(SORT_STRATEGIES)*PAGES_PER_SORT)
         if job.state == "queued":
             status["position"] = scheduler.queue.index(job) + 1
         if job.state == "running" and gate.until > time.monotonic():

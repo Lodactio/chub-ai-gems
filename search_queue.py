@@ -3,6 +3,7 @@
 from __future__ import annotations
 import os
 import math
+import logging
 import time
 import random
 import secrets
@@ -11,6 +12,26 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import timezone
 from email.utils import parsedate_to_datetime
+
+
+log = logging.getLogger("gems.upstream")
+DIAGNOSTIC_HEADERS = ("server", "cf-mitigated", "cf-ray", "retry-after", "content-type")
+RATE_WINDOW = 60  # seconds covered by the rolling request count in warnings
+
+
+def describe(response):
+    """One line about a refused response: status, the headers that tell a Cloudflare
+    challenge from a rate limit or an origin refusal, and a body excerpt (after Reithan's #14)."""
+    parts = [str(response.status_code)]
+    headers = getattr(response, "headers", None) or {}
+    for name in DIAGNOSTIC_HEADERS:
+        value = headers.get(name) if hasattr(headers, "get") else None
+        if isinstance(value, str) and value:
+            parts.append(f"{name}={value}")
+    text = getattr(response, "text", "")
+    if isinstance(text, str) and text:
+        parts.append(f"body={' '.join(text[:200].split())!r}")
+    return " ".join(parts)
 
 
 def setting(name, default, minimum=1):
@@ -31,6 +52,7 @@ class Job:
     created: float = field(default_factory=time.monotonic)
     state: str = "queued"
     completed: int = 0
+    total: int = 0  # pages this search expects to fetch; shrinks as sorts run out
     deadline: float = 0
     ended: float = 0
     subscribers: int = 0
@@ -141,6 +163,14 @@ class UpstreamGate:
         self.ban_base = setting("BAN_COOLDOWN", 900)
         self.ban_max = setting("BAN_COOLDOWN_MAX", 14400)
         self.bans = 0
+        self.started = deque()  # request start times within RATE_WINDOW
+
+    def recent(self):
+        """Requests started in the last RATE_WINDOW seconds (call with the lock held)."""
+        cutoff = time.monotonic() - RATE_WINDOW
+        while self.started and self.started[0] < cutoff:
+            self.started.popleft()
+        return len(self.started)
 
     def cooldown(self):
         """Seconds until upstream requests may start again after a pause."""
@@ -191,6 +221,7 @@ class UpstreamGate:
                             )
                         if delay <= 0:
                             self.next_start = now + self.interval
+                            self.started.append(now)
                             break
                     time.sleep(min(delay, 1))
                 response = send(deadline - now)
@@ -200,8 +231,18 @@ class UpstreamGate:
                         self.bans += 1
                         self.until = max(self.until, time.monotonic() + pause)
                         self.events += 1
+                        recent = self.recent()
+                    log.warning(
+                        "Chub blocked a request: %s [%d requests in last %ds]; "
+                        "pausing all Chub requests for %ds (block #%d in a row)",
+                        describe(response), recent, RATE_WINDOW, pause, self.bans)
                     raise self.blocked(pause)
                 if response.status_code != 429:
+                    if response.status_code >= 400:
+                        with self.lock:
+                            recent = self.recent()
+                        log.warning("Chub request failed: %s [%d requests in last %ds]",
+                                    describe(response), recent, RATE_WINDOW)
                     response.raise_for_status()
                     with self.lock:
                         self.bans = 0
@@ -210,4 +251,7 @@ class UpstreamGate:
                 with self.lock:
                     self.until = max(self.until, time.monotonic() + pause)
                     self.events += 1
+                    recent = self.recent()
+                log.warning("Chub rate limited a request: %s [%d requests in last %ds]; "
+                            "pausing %.1fs", describe(response), recent, RATE_WINDOW, pause)
         raise RuntimeError("Chub is rate limiting searches. Please retry later.")

@@ -305,7 +305,7 @@ class CatalogTests(unittest.TestCase):
     def test_username_search_filters_upstream_and_keys_separately(self):
         node = dict(id=1, fullPath="drivai/one", n_favorites=7, nChats=10, nMessages=100,
                     starCount=11, createdAt=fixture()["created_at"], name="One", topics=[])
-        with patch.object(app, "fetch_chub_page", return_value=[node]) as fetch:
+        with patch.object(app, "fetch_chub_page", return_value=([node], None)) as fetch:
             data = self.client.get("/api/query?username=Drivai").json
             self.assertEqual(data["total"], 1)
             self.assertTrue(all(call.args[-1] == "Drivai" for call in fetch.call_args_list))
@@ -319,6 +319,76 @@ class CatalogTests(unittest.TestCase):
         with patch.object(app.requests, "get", return_value=response) as get:
             app.fetch_chub_page("", 1, "default", True, {}, username="Drivai")
         self.assertEqual(get.call_args.kwargs["params"]["username"], "Drivai")
+
+    def test_search_pages_stop_when_results_run_out(self):
+        per = app.API_PER_PAGE
+        sorts = len(app.SORT_STRATEGIES)
+
+        def pages(count, sizes):
+            def fetch(query, pg, *args, **kwargs):
+                size = sizes(pg)
+                nodes = [dict(fullPath=f"u/{kwargs.get('username', '')}{pg}-{i}") for i in range(size)]
+                return nodes, count
+            return fetch
+
+        def run(count, sizes):
+            app._search_cache.clear()
+            with patch.object(app, "fetch_chub_page", side_effect=pages(count, sizes)) as fetch:
+                with app.app.test_request_context("/api/query?q=x"):
+                    key = app.parameters()[0]
+                job = Mock(key=key, deadline=time.monotonic() + 30, completed=0, total=0)
+                app.execute(job)
+                return fetch.call_count, job
+
+        # 250 matches: a full page then a short one the count confirms is last.
+        calls, job = run(250, lambda pg: per if pg == 1 else (50 if pg == 2 else 0))
+        self.assertEqual(calls, 2 * sorts)
+        self.assertEqual(job.total, 2 * sorts)
+        self.assertEqual(job.completed, job.total)
+        # No count: a short page is not trusted; the empty page after it ends the sort.
+        calls, _ = run(None, lambda pg: per if pg == 1 else (50 if pg == 2 else 0))
+        self.assertEqual(calls, 3 * sorts)
+        # A short page in the middle (count says more) does not stop the sort.
+        calls, _ = run(3000, lambda pg: 150)
+        self.assertEqual(calls, app.PAGES_PER_SORT * sorts)
+        # A short page the count confirms is last ends the sort; a full page never
+        # does on the count alone (one extra request is cheaper than a lost page).
+        self.assertFalse(app.more_pages(1, [0], 1))
+        self.assertTrue(app.more_pages(1, [0] * per, per))
+        self.assertFalse(app.more_pages(app.PAGES_PER_SORT, [0] * per, None))
+        self.assertTrue(app.more_pages(1, [0] * per, None))
+
+    def test_fetch_reports_match_count(self):
+        response = Mock(status_code=200)
+        for count, expected in [(250, 250), ("250", None), (True, None), (-1, None)]:
+            response.json.return_value = {"data": {"nodes": [], "count": count}}
+            with patch.object(app.requests, "get", return_value=response):
+                self.assertEqual(app.fetch_chub_page("", 1, "default", True, {}), ([], expected))
+        response.json.return_value = {"data": {"nodes": []}}
+        with patch.object(app.requests, "get", return_value=response):
+            self.assertEqual(app.fetch_chub_page("", 1, "default", True, {}), ([], None))
+
+    def test_showcase_does_not_cache_failed_topics_for_a_day(self):
+        topics = len(list(app.topic_rows()))
+        previous = [dict(label="old", cards=[1])]
+        app._showcase_cache = {"data": previous, "ts": 0}
+        try:
+            with patch.object(app, "fetch_showcase_topic", return_value=None):
+                self.assertIs(app.get_showcase_data(), previous)
+            age = time.time() - app._showcase_cache["ts"]
+            self.assertAlmostEqual(age, app.SHOWCASE_CACHE_TTL - app.SHOWCASE_RETRY_SECONDS, delta=5)
+            app._showcase_cache = {"data": None, "ts": 0}
+            calls = iter([None] + [[]] * (topics - 1))
+            with patch.object(app, "fetch_showcase_topic", side_effect=lambda *a: next(calls)):
+                data = app.get_showcase_data()
+            self.assertEqual(len(data), topics)
+            self.assertLess(app._showcase_cache["ts"], time.time() - app.SHOWCASE_CACHE_TTL + 600)
+            with patch.object(app, "fetch_showcase_topic", return_value=[]):
+                app._showcase_cache["ts"] = 0
+                app.get_showcase_data()
+            self.assertAlmostEqual(app._showcase_cache["ts"], time.time(), delta=5)
+        finally:
+            app._showcase_cache = {"data": None, "ts": 0}
 
     def test_search_requests_newest_first_and_distinct_pools(self):
         self.assertNotIn("n_favorites", app.SORT_STRATEGIES)
@@ -346,7 +416,7 @@ class CatalogTests(unittest.TestCase):
             app.scheduler, self.cat, app.discovery_searches, app.SEARCH_CACHE_TTL
         )
         pages = len(app.SORT_STRATEGIES) * app.PAGES_PER_SORT
-        with patch.object(app, "fetch_chub_page", return_value=[node]) as fetch:
+        with patch.object(app, "fetch_chub_page", return_value=([node], None)) as fetch:
             drain(refresher)
             wake = refresher.due()[1]
             self.assertEqual(fetch.call_count, len(searches) * pages)
@@ -396,13 +466,13 @@ class CatalogTests(unittest.TestCase):
             app.scheduler, self.cat, app.discovery_searches, app.SEARCH_CACHE_TTL,
             cooldown=lambda: pause[0],
         )
-        with patch.object(app, "fetch_chub_page", return_value=[]) as fetch:
+        with patch.object(app, "fetch_chub_page", return_value=([], None)) as fetch:
             wake = refresher.run_once()
             self.assertEqual(fetch.call_count, 0)
             self.assertGreaterEqual(wake, time.time() + 590)
             pause[0] = 0
             wake = refresher.run_once()
-        self.assertEqual(fetch.call_count, app.PAGES_PER_SORT * len(app.SORT_STRATEGIES))
+        self.assertEqual(fetch.call_count, len(app.SORT_STRATEGIES))  # empty page 1 ends each sort
         self.assertTrue(refresher.due()[0])
         self.assertGreaterEqual(wake, time.time() + refresher.spacing - 5)
 
@@ -477,7 +547,7 @@ class CatalogTests(unittest.TestCase):
             name="One",
             topics=["rpg"],
         )
-        with patch.object(app, "fetch_chub_page", return_value=[node]) as fetch:
+        with patch.object(app, "fetch_chub_page", return_value=([node], None)) as fetch:
             response = self.client.get("/api/query").json
             self.assertEqual(
                 fetch.call_count, len(app.SORT_STRATEGIES) * app.PAGES_PER_SORT
@@ -640,6 +710,26 @@ class SchedulerTests(unittest.TestCase):
         for _ in range(3):
             g.request(send, start + 2)
         self.assertGreaterEqual(time.monotonic() - start, 0.1)
+
+    def test_refusals_are_logged_with_diagnostics(self):
+        g = UpstreamGate()
+        g.interval = 0
+        banned = Mock(status_code=403, text="<title>Blocked</title>\n  Sorry",
+                      headers={"server": "cloudflare", "cf-ray": "abc-IAD", "cf-mitigated": "challenge"})
+        with self.assertLogs("gems.upstream", "WARNING") as logs:
+            with self.assertRaises(Blocked):
+                g.request(Mock(return_value=banned), time.monotonic() + 5)
+        line = logs.output[0]
+        for part in ("403", "server=cloudflare", "cf-ray=abc-IAD", "cf-mitigated=challenge",
+                     "body='<title>Blocked</title> Sorry'", "1 requests in last 60s", "block #1"):
+            self.assertIn(part, line)
+        g.until = 0
+        broken = Mock(status_code=500, text="oops", headers={})
+        broken.raise_for_status.side_effect = RuntimeError("500")
+        with self.assertLogs("gems.upstream", "WARNING") as logs:
+            with self.assertRaises(RuntimeError):
+                g.request(Mock(return_value=broken), time.monotonic() + 5)
+        self.assertIn("Chub request failed: 500 body='oops' [2 requests", logs.output[0])
 
     def test_ban_pauses_all_requests_and_doubles(self):
         g = UpstreamGate()
