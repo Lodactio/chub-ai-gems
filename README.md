@@ -72,22 +72,28 @@ python app.py
 
 ## Usage
 
+Type a name or keyword in the search bar and pick a sort. Everything else is under **Filters**.
+
 | Field | Default | What it does |
 |---|---|---|
 | **Search** | blank (global top) | Keyword search against Chub's API |
-| **Sort** | 💎 Gem Score | How results are ranked |
-| **Min Fav** | 0 | Minimum favorites threshold |
-| **Min Chat** | 0 | Minimum chat count |
-| **Min Msg** | 0 | Minimum message count |
-| **Min Days** | any | Only cards at least N days old |
-| **Max Days** | any | Only cards at most N days old (e.g. `7` = last week's releases) |
-| **NSFW** | ✅ | Include NSFW cards |
+| **Sort** | 💎 Gem Score | How results are ranked: Gem Score, Depth, Conversion, Favorites, Downloads, Chats or Messages |
+| **Include tags** | none | Comma-separated tags (e.g. `fantasy, magic`), sent to Chub so the whole pool is drawn from them |
+| **Tag matching** | Any included tag | **Any**: a card needs one of the included tags. **All**: it needs every one |
+| **Exclude tags** | none | Comma-separated tags; cards carrying any of them are dropped from the results |
+| **Minimum favorites** | 0 | Minimum favorites threshold |
+| **Minimum chats** | 0 | Minimum chat count |
+| **Minimum messages** | 0 | Minimum message count |
+| **Minimum age (days)** | any | Only cards at least N days old |
+| **Maximum age (days)** | any | Only cards at most N days old (e.g. `7` = last week's releases) |
+| **Content** | All eligible cards | Switch to **Safe for work only** to leave out NSFW cards |
 
-Min/Max Days filter on card **creation date** and are applied server-side by the Chub API, so the whole discovery pool respects the range. Combine both for a window (e.g. Min 30 + Max 90 = cards created 1–3 months ago). Each card shows its age (🗓️) in the stats row.
+The age filters work on card **creation date** and are applied server-side by the Chub API, so the whole discovery pool respects the range. Combine both for a window (e.g. minimum 30 + maximum 90 = cards created 1–3 months ago). Each card shows its age (🗓️) in the stats row.
 
-- Click the **💎 Chub AI Gems** title to reset to defaults
+- Click the **Chub AI Gems** title to return to the discovery page
 - Choose **See all** on a discovery row to browse its full catalog ranking
 - Choose a **tag** beneath the hero to browse matching catalog cards
+- Choose an **author** in the Authors row to search only their cards (`/search?username=…`)
 
 ## How Scoring Works
 
