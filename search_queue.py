@@ -43,7 +43,7 @@ class Busy(Exception):
 
 
 class Blocked(RuntimeError):
-    """Chub (or Cloudflare in front of it) is refusing requests; we are cooling down."""
+    """The source (or Cloudflare in front of it) is refusing requests; we are cooling down."""
 
 
 @dataclass(eq=False)
@@ -147,10 +147,11 @@ class Scheduler:
 
 
 class UpstreamGate:
-    """Every Chub request goes through here: a concurrency limit, a minimum
+    """Every upstream request goes through here: a concurrency limit, a minimum
     gap between request starts, and a shared pause after throttling or a block."""
 
-    def __init__(self):
+    def __init__(self, label="Upstream"):
+        self.label = label  # the source's name in messages and logs
         self.slots = threading.BoundedSemaphore(setting("UPSTREAM_WORKERS", 8))
         self.lock = threading.Lock()
         self.until = self.next_start = 0
@@ -180,7 +181,7 @@ class UpstreamGate:
     def blocked(self, wait):
         minutes = max(1, math.ceil(wait / 60))
         return Blocked(
-            f"Chub is limiting our requests. Searches resume in about {minutes} min."
+            f"{self.label} is limiting our requests. Searches resume in about {minutes} min."
         )
 
     def is_block(self, response):
@@ -233,16 +234,16 @@ class UpstreamGate:
                         self.events += 1
                         recent = self.recent()
                     log.warning(
-                        "Chub blocked a request: %s [%d requests in last %ds]; "
-                        "pausing all Chub requests for %ds (block #%d in a row)",
-                        describe(response), recent, RATE_WINDOW, pause, self.bans)
+                        "%s blocked a request: %s [%d requests in last %ds]; "
+                        "pausing all %s requests for %ds (block #%d in a row)",
+                        self.label, describe(response), recent, RATE_WINDOW, self.label, pause, self.bans)
                     raise self.blocked(pause)
                 if response.status_code != 429:
                     if response.status_code >= 400:
                         with self.lock:
                             recent = self.recent()
-                        log.warning("Chub request failed: %s [%d requests in last %ds]",
-                                    describe(response), recent, RATE_WINDOW)
+                        log.warning("%s request failed: %s [%d requests in last %ds]",
+                                    self.label, describe(response), recent, RATE_WINDOW)
                     response.raise_for_status()
                     with self.lock:
                         self.bans = 0
@@ -252,6 +253,6 @@ class UpstreamGate:
                     self.until = max(self.until, time.monotonic() + pause)
                     self.events += 1
                     recent = self.recent()
-                log.warning("Chub rate limited a request: %s [%d requests in last %ds]; "
-                            "pausing %.1fs", describe(response), recent, RATE_WINDOW, pause)
-        raise RuntimeError("Chub is rate limiting searches. Please retry later.")
+                log.warning("%s rate limited a request: %s [%d requests in last %ds]; "
+                            "pausing %.1fs", self.label, describe(response), recent, RATE_WINDOW, pause)
+        raise RuntimeError(f"{self.label} is rate limiting searches. Please retry later.")

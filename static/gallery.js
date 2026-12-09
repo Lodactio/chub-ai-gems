@@ -3,6 +3,8 @@ const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const home = location.pathname === "/";
 const catalogMode = params.get("source") === "catalog";
+// The card source's display name, from GEMS_SOURCE on the server (default Chub).
+const SOURCE = document.body.dataset.source || "Chub";
 const form = $("search"),
   advanced = $("advanced");
 let view =
@@ -35,10 +37,12 @@ function button(text, fn, cls) {
 function searchURL(p) {
   return "/search?" + p;
 }
-function chub(c) {
+function cardURL(c) {
+  // Sources give each card its url; records stored before sources existed are Chub's.
   return (
+    c.url ||
     "https://chub.ai/characters/" +
-    c.author_path.split("/").map(encodeURIComponent).join("/")
+      c.author_path.split("/").map(encodeURIComponent).join("/")
   );
 }
 function art(c, cls = "portrait") {
@@ -128,7 +132,7 @@ function authorCard(c) {
 }
 function card(c, research) {
   if (c.kind === "author") return authorCard(c);
-  const a = link("", chub(c), "card");
+  const a = link("", cardURL(c), "card");
   a.dataset.rarity = c.rarity;
   const figure = el("div", undefined, "art"),
     gem = el("span", "◆ " + c.gem_score.toFixed(1), "gem");
@@ -215,7 +219,7 @@ function feature(heroes) {
         "p",
         "No featured cards yet. Discovery searches and each completed search add cards to the catalog.",
       ),
-      button("Search Chub", () => form.requestSubmit(), "primary"),
+      button("Search " + SOURCE, () => form.requestSubmit(), "primary"),
     );
     panel.append(box);
     return;
@@ -240,7 +244,7 @@ function feature(heroes) {
     el("small", "Selected from the highest catalog scores", "note"),
   );
   const actions = el("div", undefined, "actions");
-  actions.append(link("Open on Chub ↗", chub(c), "action primary"));
+  actions.append(link("Open on " + SOURCE + " ↗", cardURL(c), "action primary"));
   if (heroes.length > 1) {
     actions.append(button("Next gem →", () => show(1), "next"));
     const dots = el("div", undefined, "dots");
@@ -438,7 +442,7 @@ async function results() {
           data.state === "queued"
             ? "Queued · position " + data.position
             : data.state === "cooldown"
-              ? "Chub cooldown · " + data.retry_after + "s"
+              ? SOURCE + " cooldown · " + data.retry_after + "s"
               : "Searching · " +
                 data.pages +
                 " of " +
@@ -458,7 +462,7 @@ async function results() {
   visible = Math.min(48, loaded.length);
   $("source").textContent = catalogMode
     ? "Discovery catalog"
-    : data.source || "Chub search";
+    : data.source || SOURCE + " search";
   $("title").textContent =
     data.title ||
     (params.get("username")
@@ -481,7 +485,7 @@ async function results() {
   if (catalogMode) {
     const p = new URLSearchParams(params);
     for (const k of ["row", "source", "version"]) p.delete(k);
-    $("stats").append(" · ", link("Search all Chub ↗", searchURL(p)));
+    $("stats").append(" · ", link("Search all " + SOURCE + " ↗", searchURL(p)));
   }
   $("status").textContent = total
     ? ""

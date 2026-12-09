@@ -16,6 +16,8 @@ from flask import Flask, render_template, request, jsonify, Response
 from datetime import datetime, timezone
 from discovery import Catalog, Refresher, conversion_confidence, matches, public
 from search_queue import Blocked, Busy, Scheduler, UpstreamGate, setting
+import sources
+from sources import Query
 
 # ─── Tunable constants ───
 # Keep operational and display settings here. Durations include their units.
@@ -37,13 +39,10 @@ DEPTH_CAP_GEM = 75.0 # gem scoring only, after ~75 depth the the contribution to
 MIN_MEDIAN_DEPTH = 0.001
 MIN_MEDIAN_CONVERSION = 0.0001
 
-# API fetching and concurrency
-PAGES_PER_SORT = 12
-API_PER_PAGE = 200
-API_CONNECT_TIMEOUT_SECONDS = 10
-SEARCH_READ_TIMEOUT_SECONDS = 45
-SHOWCASE_READ_TIMEOUT_SECONDS = 30
+# Fetching and concurrency (page sizes, sorts and timeouts belong to the source
+# adapter in sources/; GEMS_SOURCE picks it, default chub)
 SEARCH_FETCH_WORKERS = 8
+SEARCH_WAIT_GRACE_SECONDS = 45  # a blocking /api/query waits this long past the job budget
 SHOWCASE_FETCH_WORKERS = 10
 SHOWCASE_FETCH_LIMIT = 60
 SHOWCASE_MIN_CHATS = 5
@@ -187,15 +186,6 @@ def security_headers(response):
     return response
 
 
-SORT_STRATEGIES = [
-    'msgs_user',
-    'download_count',
-    'default',  # Chub's default order is by favorites
-    'last_activity_at',
-    'trending',
-    'created_at',
-]
-
 SEASONAL_SLOT = get_seasonal_topic()
 SHOWCASE_TOPICS = [
     {'query': '',                'emoji': '🎲', 'label': 'RPG',              'min_favs': 15,  'tags': 'rpg'},
@@ -263,115 +253,40 @@ def calculate_gem_scores(cards):
     return cards
 
 
-def fetch_chub_page(query, api_page, sort_by, nsfw, headers, topics='', inclusive_or=True,
-                    min_days_ago=None, max_days_ago=None, deadline=None, username=''):
-    url = "https://api.chub.ai/search"
-    params = {
-        'search': query,
-        'first': API_PER_PAGE,
-        'page': str(api_page),
-        'sort': sort_by,
-        'venus': 'false',
-        'asc': 'false',  # descending: created_at returns the newest cards first
-        'nsfw': 'true' if nsfw else 'false'
-    }
-    if topics.strip():
-        params['topics'] = topics.strip()
-        params['inclusive_or'] = 'true' if inclusive_or else 'false'
-    # Chub API filters on card creation date: min/max days since creation
-    if min_days_ago is not None:
-        params['min_days_ago'] = str(min_days_ago)
-    if max_days_ago is not None:
-        params['max_days_ago'] = str(max_days_ago)
-    if username:
-        params['username'] = username  # only this author's cards
-    response = gate.request(
-        lambda left: requests.get(url, params=params, headers=headers,
-                                  timeout=(min(left, API_CONNECT_TIMEOUT_SECONDS), min(left, SEARCH_READ_TIMEOUT_SECONDS))),
-        deadline or time.monotonic() + scheduler.budget)
-    data = response.json()["data"]
-    nodes = data["nodes"]
-    if not isinstance(nodes, list):
-        raise ValueError("Invalid search response from Chub.")
-    count = data.get("count")
-    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-        count = None  # Chub did not say how many cards match
-    return nodes, count
-
-
 def more_pages(page, nodes, count):
     """Whether a sort's next page can hold cards (count-based paging, after Reithan's #15).
 
     Pages are fetched one after another per sort, so a narrow search stops early
-    instead of sending all PAGES_PER_SORT requests. An empty page always ends the
-    sort. A short page ends it only when Chub's match count agrees it was the last,
-    so a short page in the middle of the results cannot cut the pool off.
+    instead of sending all of the source's max_pages requests. An empty page always
+    ends the sort. A short page ends it only when the source's match count agrees it
+    was the last, so a short page in the middle of the results cannot cut the pool off.
     """
-    if page >= PAGES_PER_SORT or not nodes:
+    if page >= source.max_pages or not nodes:
         return False
-    if len(nodes) < API_PER_PAGE and count is not None and page * API_PER_PAGE >= count:
+    if len(nodes) < source.page_size and count is not None and page * source.page_size >= count:
         return False
     return True
 
 
-def fetch_showcase_topic(topic, headers):
+def fetch_showcase_topic(topic):
     """Fetch a small set of cards for a showcase topic, score them, return top N."""
-    url = "https://api.chub.ai/search"
-    params = {
-        'search': topic.get('query', ''),
-        'first': SHOWCASE_FETCH_LIMIT,
-        'page': '1',
-        'sort': 'download_count',
-        'venus': 'false',
-        'asc': 'false',
-        'nsfw': 'true',
-        'include_forks': 'false'
-    }
-    # Use tags if provided for tighter showcase results
-    if topic.get('tags'):
-        params['topics'] = topic['tags']
-        # Use exclusive (AND) mode if specified, otherwise default to OR
-        if topic.get('exclusive'):
-            params['inclusive_or'] = 'false'
-        else:
-            params['inclusive_or'] = 'true'
+    query = Query(
+        text=topic.get('query', ''),
+        tags=tuple(sorted({t.strip().lower() for t in topic.get('tags', '').split(',') if t.strip()})),
+        match_all=bool(topic.get('exclusive')),  # exclusive (AND) mode, otherwise OR
+        nsfw=True, include_forks=False)
     try:
-        r = gate.request(lambda left: requests.get(
-            url, params=params, headers=headers,
-            timeout=(min(left, API_CONNECT_TIMEOUT_SECONDS), min(left, SHOWCASE_READ_TIMEOUT_SECONDS))),
-            time.monotonic() + scheduler.budget)
-        if r.status_code != 200:
-            app.logger.warning(f"Showcase fetch non-200 (topic={topic.get('label')}): {r.status_code}")
-            return None  # a failure, not an empty topic: see get_showcase_data
-        data = r.json()
-        nodes = data.get('data', {}).get('nodes', [])
-
+        nodes, _ = source.fetch(query, source.showcase_sort, 1,
+                                time.monotonic() + scheduler.budget, limit=SHOWCASE_FETCH_LIMIT)
         cards = []
         for node in nodes:
-            favs = int(node.get('n_favorites', 0) or 0)
-            chats = int(node.get('nChats', 0) or 0)
-            messages = int(node.get('nMessages', 0) or 0)
-            downloads = int(node.get('starCount', 0) or 0)
-
-            if chats < SHOWCASE_MIN_CHATS or messages < SHOWCASE_MIN_MESSAGES:
+            card = source.card(node, query)
+            if not card or card['chats'] < SHOWCASE_MIN_CHATS or card['messages'] < SHOWCASE_MIN_MESSAGES:
                 continue
-
-            fp = node.get('fullPath', '')
-            author = fp.split('/')[0] if '/' in fp else fp
-
-            cards.append({
-                'name': node.get('name', 'Untitled'),
-                'author': author,
-                'author_path': fp,
-                'avatar_url': node.get('avatar_url', ''),
-                'downloads': downloads,
-                'favorites': favs,
-                'chats': chats,
-                'messages': messages,
-                'topics': node.get('topics', []),  # needed for exclusion
-                'smoothed_depth': calculate_smoothed_depth(messages, chats),
-                'smoothed_conversion': calculate_smoothed_conversion(favs, chats, downloads),
-            })
+            card['smoothed_depth'] = calculate_smoothed_depth(card['messages'], card['chats'])
+            card['smoothed_conversion'] = calculate_smoothed_conversion(
+                card['favorites'], card['chats'], card['downloads'])
+            cards.append(card)
 
         # Exclude unwanted tags
         exclude = topic.get('exclude_tags', [])
@@ -409,18 +324,12 @@ def get_showcase_data():
         if _showcase_cache['data'] and (now - _showcase_cache['ts']) < SHOWCASE_CACHE_TTL:
             return _showcase_cache['data']
 
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-                          'AppleWebKit/537.36 (KHTML, like Gecko) '
-                          'Chrome/119.0.0.0 Safari/537.36'
-        }
-
         topics = [t for _, t in topic_rows()]
         result = []
         failed = 0
         with ThreadPoolExecutor(max_workers=SHOWCASE_FETCH_WORKERS) as executor:
             futures = {
-            executor.submit(fetch_showcase_topic, t, headers): t
+            executor.submit(fetch_showcase_topic, t): t
             for t in topics
         }
             for future in as_completed(futures):
@@ -457,7 +366,7 @@ def get_showcase_data():
 @app.get("/")
 @app.get("/search")
 def home():
-    return render_template("gallery.html", sorts=SORT_KEYS)
+    return render_template("gallery.html", sorts=SORT_KEYS, source=source.label)
 
 
 @app.route('/api/showcase')
@@ -510,7 +419,7 @@ def rss_feed(category=None):
         name = xml_escape(item.get('name', 'Untitled'))
         author = xml_escape(item.get('author', 'unknown'))
         topic = xml_escape(item.get('topic', ''))
-        link = "https://chub.ai/characters/" + xml_escape(item.get('author_path', ''))
+        link = xml_escape(item.get('url', ''))
         score = round(item.get('gem_score', 0))
         depth = round(item.get('smoothed_depth', 0))
         conv = round(item.get('smoothed_conversion', 0) * 100, 1)
@@ -532,7 +441,7 @@ def rss_feed(category=None):
     <channel>
         <title>{title}</title>
         <link>http://localhost:{SERVER_PORT}</link>
-        <description>High-engagement character card discoveries from Chub.ai</description>
+        <description>High-engagement character card discoveries from {xml_escape(source.label)}</description>
         <lastBuildDate>{now}</lastBuildDate>
         <ttl>{RSS_TTL_MINUTES}</ttl>
         {rss_items}
@@ -609,28 +518,25 @@ def execute(job):
         return cached
     query, topics, inclusive_or, min_favs, min_chats, min_msgs, nsfw, exclude_set, min_days_ago, max_days_ago, username = cache_key
     now = time.time()
+    search = Query(text=query, tags=tuple(t for t in topics.split(',') if t),
+                   match_all=not inclusive_or, nsfw=nsfw, min_days_ago=min_days_ago,
+                   max_days_ago=max_days_ago, author=username)
     try:
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-                          'AppleWebKit/537.36 (KHTML, like Gecko) '
-                          'Chrome/119.0.0.0 Safari/537.36'
-        }
-
         card_map = {}
         total_raw = 0
 
         # Each sort walks its pages in order and stops once the results run out;
         # the upstream gate, not this pool, sets the request rate.
-        job.total = len(SORT_STRATEGIES) * PAGES_PER_SORT
+        job.total = len(source.sorts) * source.max_pages
         with ThreadPoolExecutor(max_workers=SEARCH_FETCH_WORKERS) as executor:
             futures = {}
 
             def submit(sort_by, pg):
-                future = executor.submit(fetch_chub_page, query, pg, sort_by, nsfw, headers, topics, inclusive_or, min_days_ago, max_days_ago, job.deadline, username)
+                future = executor.submit(source.fetch, search, sort_by, pg, job.deadline)
                 futures[future] = (sort_by, pg)
                 return future
 
-            pending = {submit(sort_by, 1) for sort_by in SORT_STRATEGIES}
+            pending = {submit(sort_by, 1) for sort_by in source.sorts}
             ready = []
             while pending or ready:
                 if not ready:
@@ -648,48 +554,38 @@ def execute(job):
                 if more_pages(pg, nodes, count):
                     pending.add(submit(sort_by, pg + 1))
                 else:
-                    job.total -= PAGES_PER_SORT - pg
+                    job.total -= source.max_pages - pg
                 total_raw += len(nodes)
                 for node in nodes:
-                    fp = node.get('fullPath', '')
-                    if not fp:
+                    card = source.card(node, search)
+                    if not card:
                         continue
+                    fp = card['author_path']
                     if fp in card_map:
                         card_map[fp]['found_in'].add(sort_by)
-                        # Union topics from all sources
-                        existing = set(card_map[fp]['node'].get('topics', []))
-                        incoming = set(node.get('topics', []))
+                        # Union topics from all sorts
+                        existing = set(card_map[fp]['card']['topics'])
+                        incoming = set(card['topics'])
                         if incoming - existing:
-                            card_map[fp]['node']['topics'] = list(existing | incoming)
+                            card_map[fp]['card']['topics'] = list(existing | incoming)
                     else:
-                        card_map[fp] = {'node': node, 'found_in': {sort_by}}
+                        card_map[fp] = {'card': card, 'found_in': {sort_by}}
 
         pool_unique = len(card_map)
 
         processed = []
         for fp, entry in card_map.items():
-            node = entry['node']
-            found_in = entry['found_in']
-            favs = int(node.get('n_favorites', 0) or 0)
-            chats = int(node.get('nChats', 0) or 0)
-            messages = int(node.get('nMessages', 0) or 0)
-            downloads = int(node.get('starCount', 0) or 0)
-
+            card = entry['card']
+            favs, chats, messages = card['favorites'], card['chats'], card['messages']
             if favs < min_favs or chats < min_chats or messages < min_msgs:
                 continue
             # Tag exclusion
             if exclude_set:
-                card_topics = {t.lower().strip() for t in node.get('topics', [])}
+                card_topics = {t.lower().strip() for t in card['topics']}
                 if card_topics & exclude_set:
                     continue
 
-            raw_depth = messages / chats if chats > 0 else 0.0
-            raw_conversion = favs / chats if chats > 0 else 0.0
-            smoothed_depth = calculate_smoothed_depth(messages, chats)
-            smoothed_conversion = calculate_smoothed_conversion(favs, chats, downloads)
-            author = fp.split('/')[0] if '/' in fp else fp
-
-            created_at = node.get('createdAt') or ''
+            created_at = card['created_at']
             days_old = None
             if created_at:
                 try:
@@ -698,30 +594,15 @@ def execute(job):
                 except (ValueError, TypeError):
                     pass
 
-            processed.append({
-                'id': node.get('id'),
-                'nsfw': node.get('nsfw') if isinstance(node.get('nsfw'), bool) else (False if not nsfw else None),
-                'is_fork': bool(node.get('forkedFrom') or node.get('isFork')),
-                'name': node.get('name') or 'Untitled',
-                'tagline': node.get('tagline', ''),
-                'author': author,
-                'author_path': fp,
-                'avatar_url': node.get('avatar_url', ''),
-                'downloads': downloads,
-                'favorites': favs,
-                'chats': chats,
-                'messages': messages,
-                'raw_depth': raw_depth,
-                'raw_conversion': raw_conversion,
-                'smoothed_depth': smoothed_depth,
-                'smoothed_conversion': smoothed_conversion,
-                'created_at': created_at,
-                'days_old': days_old,
-                'topics': node.get('topics', []),
-                '_missing_counts': [name for name, upstream in (('favorites','n_favorites'),
-                    ('chats','nChats'),('messages','nMessages'),('downloads','starCount')) if node.get(upstream) is None],
-                'found_in': sorted(list(found_in))
-            })
+            card.update(
+                raw_depth=messages / chats if chats > 0 else 0.0,
+                raw_conversion=favs / chats if chats > 0 else 0.0,
+                smoothed_depth=calculate_smoothed_depth(messages, chats),
+                smoothed_conversion=calculate_smoothed_conversion(favs, chats, card['downloads']),
+                days_old=days_old,
+                found_in=sorted(entry['found_in']),
+            )
+            processed.append(card)
 
         processed = calculate_gem_scores(processed)
         for card in processed:
@@ -752,7 +633,7 @@ def execute(job):
             raise RuntimeError(str(exc)) from None
         if gate.cooldown():
             raise RuntimeError(str(gate.blocked(gate.cooldown()))) from None
-        raise RuntimeError("Chub search could not complete. Please retry later.") from None
+        raise RuntimeError(f"{source.label} search could not complete. Please retry later.") from None
 
 
 def topic_rows():
@@ -841,10 +722,17 @@ def favorite_confidence(card):
     return conversion_confidence(card, C_CONV, PRIOR_CONV)
 
 
-catalog = Catalog(score_catalog, rarity, topic_rows, (SHOWCASE_MIN_CHATS, SHOWCASE_MIN_MESSAGES),
-                  discovery_searches, favorite_confidence, rate_authors)
-scheduler = Scheduler(execute)
+# The card source (sources/): Chub unless GEMS_SOURCE names another adapter.
+# Each source paces and pauses its own upstream requests and keeps its own catalog.
 gate = UpstreamGate()
+source = sources.load(os.getenv("GEMS_SOURCE", "chub"), gate)
+gate.label = source.label
+catalog = Catalog(score_catalog, rarity, topic_rows, (SHOWCASE_MIN_CHATS, SHOWCASE_MIN_MESSAGES),
+                  discovery_searches, favorite_confidence, rate_authors,
+                  path=os.getenv("GEMS_CATALOG_PATH") or (
+                      "data/discovery.sqlite3" if source.name == "chub"
+                      else f"data/discovery-{source.name}.sqlite3"))
+scheduler = Scheduler(execute)
 refresher = Refresher(scheduler, catalog, discovery_searches, SEARCH_CACHE_TTL, app.logger,
                       cooldown=gate.cooldown)
 
@@ -923,7 +811,7 @@ def query_api():
     if request.method == "POST":
         return jsonify(token=token), 202
     try:
-        job.done.wait(scheduler.queue_ttl + scheduler.budget + SEARCH_READ_TIMEOUT_SECONDS)
+        job.done.wait(scheduler.queue_ttl + scheduler.budget + SEARCH_WAIT_GRACE_SECONDS)
         if job.result is None:
             return jsonify(error=job.error or "Search expired."), 502
         return jsonify(_sorted_response(job.result, sort))
@@ -941,7 +829,7 @@ def search_status(token):
         if subscription is None:
             return jsonify(state="expired",error="Search subscription expired."), 410
         job, sort = subscription
-        status = dict(state=job.state, pages=job.completed, total_pages=job.total or len(SORT_STRATEGIES)*PAGES_PER_SORT)
+        status = dict(state=job.state, pages=job.completed, total_pages=job.total or len(source.sorts)*source.max_pages)
         if job.state == "queued":
             status["position"] = scheduler.queue.index(job) + 1
         if job.state == "running" and gate.until > time.monotonic():
@@ -950,16 +838,17 @@ def search_status(token):
             status["error"] = job.error
         result = job.result if job.state == "completed" else None
     if result is not None:
-        status.update(_sorted_response(result, sort), source="Chub search")
+        status.update(_sorted_response(result, sort), source=f"{source.label} search")
     return jsonify(status)
 
 
 if __name__ == '__main__':
-    total_calls = len(SORT_STRATEGIES) * PAGES_PER_SORT
+    total_calls = len(source.sorts) * source.max_pages
     print("=" * STARTUP_SEPARATOR_WIDTH)
     print("  💎 Chub AI Gems — Discovery Catalog")
     print("=" * STARTUP_SEPARATOR_WIDTH)
-    print(f"  Search: {len(SORT_STRATEGIES)} pools × {PAGES_PER_SORT} pages = {total_calls} calls")
+    print(f"  Source: {source.label} ({source.name})")
+    print(f"  Search: {len(source.sorts)} pools × up to {source.max_pages} pages = up to {total_calls} calls")
     print(f"  Discovery: {len(discovery_searches())} full searches, refreshed as cache expires ({SEARCH_CACHE_TTL}s)")
     print(f"  Showcase: {len(SHOWCASE_TOPICS)} topics × top {SHOWCASE_CARDS_PER_TOPIC} each (cached {SHOWCASE_CACHE_TTL}s)")
     print(f"  Gem = (depth/med + conv/med) × log(favs + 1)")
