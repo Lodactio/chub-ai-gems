@@ -79,13 +79,20 @@ Answer each of these in the source's note before writing an adapter.
 
 ## Scoring across sources
 
-The Gem Score and the rarity thresholds (depth >= 30 for Sapphire,
-conversion >= 0.15 for Rose) were tuned on Chub. Medians are taken
-per pool, so the score itself adapts to a new source. The thresholds do
-not. Before a second source ships, adapters should declare which signals
-they provide and what counts as exposure, and the score should fall back
-cleanly when a signal is missing (for example Pygmalion has no message
-counts, Wyvern has no chat counts).
+The Gem Score's medians are taken per pool, so the score adapts to a new
+source by itself. What a source lacks is declared on the adapter (`counts`,
+`exposure` and `rose_conversion` in `sources/base.py`). Gems then leaves out
+the signals it cannot compute, and does not score them as zero. See "Sources
+that don't report every count" in the main README.
+
+- **No chats or messages:** no depth. This applies to Botbooru (neither),
+  Wyvern (no chats) and Pygmalion (no messages). The score uses
+  conversion alone, rescaled to the same scale.
+- **Exposure:** choose the count that best measures "saw the card" on that
+  site: chats + downloads on Chub, views where a site has them.
+- **Rose threshold:** 0.15 is tuned on Chub's exposure. Set
+  `rose_conversion` from the site's own data, for example around its
+  top 5-10% of conversion.
 
 ## Provenance
 

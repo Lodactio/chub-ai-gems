@@ -99,8 +99,8 @@ The response is `{"total": 6119, "total_is_capped": false, "posts": [...]}`.
   Sapphire can never trigger.
 - **Conversion:** better as favorites / views, or
   favorites / (downloads + views), than as favorites / downloads.
-  `views` is the closest thing to exposure. That needs the per-source
-  signal declaration in the [index](../README.md#scoring-across-sources).
+  `views` is the closest thing to exposure. Declare it with
+  `exposure = ("views",)`; see the [index](../README.md#scoring-across-sources).
 
 ## Card mapping
 
@@ -135,10 +135,10 @@ more than one source.
 1. Send the admin a short note through the site's contact options. Describe
    Gems as in the [index](../README.md#asking-for-permission), and say the
    adapter only reads `/posts/`.
-2. Add a per-source signal declaration and a scoring fallback, so a source
-   without messages or chats does not get a flat prior depth. Without this,
-   Botbooru cards would rank on conversion alone, which is acceptable but
-   weak.
+2. Done: per-source signal declarations. Declare
+   `counts = ("favorites", "downloads")` and `exposure = ("views",)`, put
+   `views` on each card, and set `rose_conversion` from real data. Gems then
+   scores on conversion alone, with no flat prior depth.
 3. Write `sources/botbooru.py`:
    - It is a live adapter: `fetch` maps `Query` to `sort`, `q`, `sfw_only`,
      `limit` and `offset`, and returns `(posts, total)`.

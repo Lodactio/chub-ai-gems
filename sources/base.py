@@ -9,12 +9,63 @@ Gems card". See sources/template.py for a commented starting point.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 
 
 # Keys every Gems card must have (see Source.card).
 REQUIRED_KEYS = ("author_path", "name", "author", "url", "avatar_url", "tagline",
                  "created_at", "topics", "favorites", "chats", "messages",
                  "downloads", "nsfw", "is_fork", "_missing_counts")
+
+# The four engagement counts a card carries (0 when the site does not report one).
+COUNT_KEYS = ("favorites", "chats", "messages", "downloads")
+
+
+@dataclass(frozen=True)
+class Signals:
+    """What Gems can score for a source, worked out from what the site reports.
+
+    depth       messages per chat: needs both chats and messages
+    conversion  favorites per exposure: needs favorites and an exposure count
+    A signal the site cannot support is None on its cards (smoothed_depth,
+    norm_depth, ...) and is left out of the Gem Score and rarity rather than
+    counted as zero or as the prior.
+    """
+
+    counts: tuple[str, ...]
+    exposure: tuple[str, ...]
+    rose_conversion: float
+
+    @property
+    def depth(self):
+        return "chats" in self.counts and "messages" in self.counts
+
+    @property
+    def conversion(self):
+        return "favorites" in self.counts and bool(self.exposure)
+
+    def reports(self, count):
+        return count in self.counts
+
+    def exposure_of(self, card):
+        return sum(float(card.get(k) or 0) for k in self.exposure)
+
+    @classmethod
+    def of(cls, source):
+        counts = tuple(k for k in COUNT_KEYS if k in source.counts)
+        unknown = set(source.counts) - set(COUNT_KEYS)
+        if unknown:
+            raise ValueError(f"{source.name}: counts must be among {COUNT_KEYS}, not {sorted(unknown)}")
+        # A count the site does not report cannot be exposure; extra card keys
+        # such as "views" can.
+        exposure = tuple(k for k in source.exposure if k in counts or k not in COUNT_KEYS)
+        if "favorites" not in counts:
+            raise ValueError(f"{source.name}: Gems needs a favorites (or likes) count to score cards")
+        signals = cls(counts, exposure, float(source.rose_conversion))
+        if not (signals.depth or signals.conversion):
+            raise ValueError(f"{source.name}: needs chats and messages (depth) or an exposure "
+                             "count (conversion) to score cards")
+        return signals
 
 
 @dataclass(frozen=True)
@@ -46,10 +97,26 @@ class Source:
     max_pages = 12  # pages per sort at most
     showcase_sort = ""  # order for the legacy /api/showcase and /rss topics
 
+    # Which of COUNT_KEYS the site reports. Leave out the ones it does not have:
+    # Gems then scores without them instead of reading the zeros as real.
+    counts: tuple[str, ...] = COUNT_KEYS
+    # Card keys summed as a card's exposure for favorite conversion: each is a
+    # chance to favorite. Chub uses chats + downloads; a site with view counts
+    # can name an extra card key such as "views" here (and put it on its cards).
+    exposure: tuple[str, ...] = ("chats", "downloads")
+    # Rose rarity: smoothed conversion at least this. 0.15 is tuned on Chub's
+    # chats + downloads exposure; a site with another exposure needs its own.
+    rose_conversion = 0.15
+
     def __init__(self, gate):
         # Every upstream request must go through gate.request(send, deadline):
         # it spaces requests out and pauses when the site refuses us.
         self.gate = gate
+
+    @cached_property
+    def signals(self) -> Signals:
+        """What Gems can score for this source (see Signals)."""
+        return Signals.of(self)
 
     def fetch(self, query: Query, sort: str, page: int, deadline: float,
               limit: int | None = None):
@@ -67,7 +134,8 @@ class Source:
           author_path  unique, stable id of the card on this site (catalog key)
           name, author, url, avatar_url, tagline, created_at (ISO 8601 or "")
           topics       list of tag names
-          favorites, chats, messages, downloads   ints (0 when unknown)
+          favorites, chats, messages, downloads   ints (0 when unknown;
+                       declare the ones the site never has in `counts`)
           nsfw         True, False or None when unknown
           is_fork      bool
           _missing_counts  names of the four counts the site did not report

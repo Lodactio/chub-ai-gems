@@ -29,6 +29,11 @@ class MySiteSource(Source):
     page_size = 100
     max_pages = 10
     showcase_sort = "popular"
+    # What the site reports (see sources.base.Source). This one has likes and
+    # chats but no message or download counts, so Gems scores it on conversion
+    # (favorites per chat) without depth.
+    counts = ("favorites", "chats")
+    exposure = ("chats",)
 
     def fetch(self, query: Query, sort: str, page: int, deadline: float,
               limit: int | None = None):

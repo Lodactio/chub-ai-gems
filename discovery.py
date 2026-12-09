@@ -21,16 +21,18 @@ from search_queue import Busy, setting
 CONVERSION_CONFIDENCE_Z = 1.96
 
 
-def conversion_confidence(card, strength=20.0, prior=0.05, z=CONVERSION_CONFIDENCE_Z):
+def conversion_confidence(card, strength=20.0, prior=0.05, z=CONVERSION_CONFIDENCE_Z,
+                          exposure=("chats", "downloads")):
     """Lower confidence bound on a card's favorite conversion.
 
     Uses the same prior as smoothed conversion (strength x prior pseudo-favorites)
     as a Beta posterior and returns mean - z * sd, so a high ratio only ranks
-    well once enough people have seen the card. Exposure is chats + downloads,
-    and at least favorites: anyone who favorited a card was exposed to it.
+    well once enough people have seen the card. Exposure is the source's exposure
+    counts (chats + downloads on Chub), and at least favorites: anyone who
+    favorited a card was exposed to it.
     """
     favorites = max(0.0, float(card.get("favorites") or 0))
-    n = max(float(card.get("chats") or 0) + float(card.get("downloads") or 0), favorites)
+    n = max(sum(float(card.get(k) or 0) for k in exposure), favorites)
     a = favorites + strength * prior
     b = n - favorites + strength * (1 - prior)
     total = a + b
@@ -122,7 +124,7 @@ def public(card):
 class Catalog:
     def __init__(
         self, score, rarity, topics, minima, searches=None, confidence=None, authors=None,
-        path=None,
+        path=None, counts=None,
     ):
         self.score, self.rarity, self.topics, self.minima = (
             score,
@@ -136,6 +138,8 @@ class Catalog:
         self.confidence = confidence or conversion_confidence
         # Optional: rates authors from catalog cards for the Authors row.
         self.authors = authors
+        # Callable returning the counts the source reports (all four by default).
+        self.counts = counts or (lambda: ("favorites", "chats", "messages", "downloads"))
         self.path = Path(path or os.getenv("GEMS_CATALOG_PATH", "data/discovery.sqlite3"))
         self.lock = threading.Lock()
         self.snapshots = {}
@@ -341,6 +345,9 @@ class Catalog:
 
         def add(key, title, reason, members, order="gem_score", seasonal=False):
             if key not in disabled:
+                # A card without the ordering signal (its source cannot score
+                # it) has no place in a row ranked by it.
+                members = [c for c in members if c.get(order) is not None]
                 rows.append(
                     dict(
                         id=key,
@@ -376,23 +383,28 @@ class Catalog:
         # the card converts: depth at least the lowest median depth of the
         # searches it appears in, then the lower confidence bound on
         # favorite conversion.
-        catalog_median = (
-            statistics.median(c["smoothed_depth"] for c in normal) if normal else 0
-        )
+        # Without a depth signal (the source reports no chats or messages)
+        # the row ranks on conversion alone.
+        depths = [c["smoothed_depth"] for c in normal if c.get("smoothed_depth") is not None]
+        catalog_median = statistics.median(depths) if depths else 0
         for c in normal:
             c["conversion_confidence"] = self.confidence(c)
         add(
             "conversion",
             "Instant Favorites",
-            "Reliably favorited, deeper than its searches' median",
+            "Reliably favorited, deeper than its searches' median"
+            if depths
+            else "Reliably favorited",
             [
                 c
                 for c in normal
-                if c["smoothed_depth"] >= lowest_median_depth(c, catalog_median)
+                if c.get("smoothed_depth") is None
+                or c["smoothed_depth"] >= lowest_median_depth(c, catalog_median)
             ],
             "conversion_confidence",
         )
         modest = setting("BURIED_AUDIENCE", 500)
+        counts = self.counts()
         add(
             "buried",
             "Buried Treasure",
@@ -468,8 +480,9 @@ class Catalog:
                 topic["label"],
                 topic["tags"].replace(",", " · "),
                 chosen,
-                # The seasonal row leads with its most-talked-to cards.
-                "messages" if key == "seasonal" else "gem_score",
+                # The seasonal row leads with its most-talked-to cards, where
+                # the source counts messages.
+                "messages" if key == "seasonal" and "messages" in counts else "gem_score",
                 seasonal=key == "seasonal",
             )
         return rows

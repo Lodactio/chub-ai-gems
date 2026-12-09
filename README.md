@@ -110,6 +110,16 @@ A card with 10,000 favorites but 200,000 chats and 400,000 messages has:
 
 That's thumbnail bait. Gems ranks it lower than a card with 500 favorites, 2,000 chats, and 100,000 messages (depth 50, conversion 25%).
 
+### Sources that don't report every count
+Not every card site counts what Chub counts: Botbooru has no chats, for example, and some sites have views instead. An adapter declares the counts its site reports (see [Card sources](#card-sources)), and Gems scores with what is there:
+
+- **No chats or messages:** there is no depth. Cards show no Depth figure, the Gem Score uses conversion alone, Sapphire cannot occur, and Deep Discoveries, the Depth sort and the minimum chats and messages filters are hidden. Instant Favorites ranks on conversion alone.
+- **Engagement is rescaled** to the weight of both signals, so a card at its pool's medians scores the same whether its source has one signal or two, and thresholds such as Gold stay comparable.
+- **Exposure is per source:** conversion divides favorites by the source's exposure counts (chats + downloads on Chub; views on a site that has them).
+- **Missing counts are hidden** in cards, sorts and filters rather than shown as 0.
+
+On Chub, which reports everything, scores are unchanged.
+
 ## Card sources
 
 Gems is built to run as your own little card search. Everything that talks to a card site lives in a **source adapter** in `sources/`; the rest — the queue, request pacing and ban cooldowns, merging sort orders, Gem scoring, the discovery catalog and the gallery — works the same for any site. Chub (`sources/chub.py`) is the default and only built-in source.
@@ -120,7 +130,13 @@ To search another site, write an adapter:
 2. Fill in the class attributes (`name`, `label`, the site's `sorts`, `page_size`, `max_pages`) and two methods:
    - `fetch(query, sort, page, deadline, limit=None)` returns one page of raw cards and the site's total match count (or `None`). Send every request through `self.gate.request(...)`, and raise on any failure rather than returning an empty page.
    - `card(raw, query)` turns one raw card into a Gems card with the keys in `sources.REQUIRED_KEYS`. Report counts the site does not have as 0 and list them in `_missing_counts`.
-3. Run with `GEMS_SOURCE=package.module:ClassName`, or register the class in `sources/__init__.py` and use its `name`.
+3. Declare what the site reports, if it is not everything Chub has:
+   - `counts`: which of favorites, chats, messages and downloads the site has at all.
+   - `exposure`: the card keys summed as conversion exposure. The default is chats + downloads; a site with view counts can use `("views",)` and put `views` on its cards.
+   - `rose_conversion`: the conversion a card needs for Rose. 0.15 is tuned on Chub's exposure.
+
+   Gems needs a favorites (or likes) count plus at least one signal: depth (chats and messages) or conversion (an exposure count). A signal the site cannot support is left out rather than scored as zero; see [Sources that don't report every count](#sources-that-dont-report-every-count).
+4. Run with `GEMS_SOURCE=package.module:ClassName`, or register the class in `sources/__init__.py` and use its `name`.
 
 Notes on the sites we have looked at, with their endpoints, the signals they expose, their crawl rules and our verdicts, are in [`sources/docs/`](sources/docs/). Start a new investigation from [`sources/docs/TEMPLATE.md`](sources/docs/TEMPLATE.md).
 

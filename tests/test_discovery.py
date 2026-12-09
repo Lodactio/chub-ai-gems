@@ -12,7 +12,7 @@ import app
 from search_queue import Scheduler, Busy, Blocked, UpstreamGate
 from discovery import Refresher
 import sources
-from sources import Query, Source
+from sources import Query, Signals, Source
 
 
 def fixture(name="Card", days=7, topics=("rpg",), **overrides):
@@ -753,6 +753,142 @@ class CatalogTests(unittest.TestCase):
                 ).status_code,
                 200,
             )
+
+
+class BooruSource(Source):
+    """A Botbooru-like site: favorites, downloads and views, no chats or messages."""
+
+    name, label = "booru", "Booru"
+    sorts = ("favorites",)
+    page_size, max_pages, showcase_sort = 50, 1, "favorites"
+    counts = ("favorites", "downloads")
+    exposure = ("views",)
+    rose_conversion = 0.05
+
+    def __init__(self, gate, posts=()):
+        super().__init__(gate)
+        self.posts = list(posts)
+
+    def fetch(self, query, sort, page, deadline, limit=None):
+        return (self.posts if page == 1 else []), len(self.posts)
+
+    def card(self, raw, query):
+        return {
+            "id": raw["id"], "author_path": "booru/" + raw["id"], "name": raw["id"].title(),
+            "author": "writer", "url": "https://booru.example/post/" + raw["id"],
+            "avatar_url": "", "tagline": "", "created_at": "", "topics": ["rpg"],
+            "favorites": raw["favs"], "chats": 0, "messages": 0, "downloads": raw["dls"],
+            "views": raw["views"], "nsfw": False, "is_fork": False,
+            "_missing_counts": ["chats", "messages"],
+        }
+
+
+def post(key, favs, views, dls=None):
+    return dict(id=key, favs=favs, views=views, dls=views // 4 if dls is None else dls)
+
+
+class MissingCountsTests(unittest.TestCase):
+    """Scoring a source that does not report every count (Botbooru has no chats)."""
+
+    def setUp(self):
+        app._search_cache.clear()
+        app._rate_limits.clear()
+        self.client = app.app.test_client()
+
+    def booru(self, posts=()):
+        return BooruSource(UpstreamGate(label="Booru"), posts)
+
+    def test_signals_follow_what_the_source_reports(self):
+        chub = sources.load("chub", UpstreamGate()).signals
+        self.assertEqual((chub.depth, chub.conversion, chub.exposure),
+                         (True, True, ("chats", "downloads")))
+        booru = self.booru().signals
+        self.assertEqual((booru.depth, booru.conversion, booru.exposure), (False, True, ("views",)))
+        self.assertEqual(booru.exposure_of(dict(views=90, downloads=10)), 90)
+
+        def signals(**attrs):
+            return Signals.of(type("Site", (BooruSource,), attrs)(UpstreamGate()))
+
+        # The default exposure drops counts the site does not report.
+        self.assertEqual(signals(exposure=("chats", "downloads")).exposure, ("downloads",))
+        chats_only = signals(counts=("favorites", "chats", "messages"), exposure=("chats", "downloads"))
+        self.assertEqual((chats_only.depth, chats_only.exposure), (True, ("chats",)))
+        for bad in (dict(counts=("chats", "messages")),  # nothing to favor by
+                    dict(counts=("favorites",), exposure=("chats",)),  # no signal at all
+                    dict(counts=("favorites", "likes"))):  # not a Gems count
+            with self.subTest(bad), self.assertRaises(ValueError):
+                signals(**bad)
+
+    def test_one_signal_scores_on_the_same_scale_as_two(self):
+        def at_median(depth, conv):
+            pool = [dict(favorites=f, smoothed_depth=d, smoothed_conversion=c)
+                    for f, d, c in ((10, depth, conv), (10, depth and depth * 2, conv and conv * 2),
+                                    (10, depth and depth / 2, conv and conv / 2))]
+            return app.calculate_gem_scores(pool)[0]
+
+        both, conv_only = at_median(20.0, 0.1), at_median(None, 0.1)
+        self.assertAlmostEqual(both["engagement"], 2.0)
+        self.assertAlmostEqual(conv_only["engagement"], 2.0)
+        self.assertAlmostEqual(conv_only["gem_score"], both["gem_score"])
+        self.assertIsNone(conv_only["norm_depth"])
+        self.assertIsNone(conv_only["median_depth"])
+
+    def test_search_scores_without_depth(self):
+        posts = [post("hit", favs=400, views=2000), post("seen", favs=40, views=8000),
+                 post("new", favs=3, views=30)]
+        with patch.object(app, "source", self.booru(posts)):
+            # Minimums on counts the site lacks are dropped, not failed by every card.
+            data = self.client.get("/api/query?min_chats=50&min_msgs=500&sort=depth").json
+            by_id = {c["author_path"]: c for c in data["results"]}
+            self.assertEqual(set(by_id), {"booru/hit", "booru/seen", "booru/new"})
+            hit = by_id["booru/hit"]
+            self.assertIsNone(hit["smoothed_depth"])
+            self.assertIsNone(hit["raw_depth"])
+            self.assertIsNone(hit["norm_depth"])
+            # Conversion uses views, the source's exposure, not chats + downloads.
+            self.assertAlmostEqual(hit["smoothed_conversion"], app.calculate_smoothed_conversion(400, 2000, 0))
+            self.assertAlmostEqual(hit["raw_conversion"], 400 / 2000)
+            # A depth sort is not offered, so the request falls back to Gem Score order.
+            self.assertEqual(data["results"][0]["author_path"], "booru/hit")
+            # Rose uses the source's own threshold; Sapphire cannot happen without depth.
+            self.assertEqual(hit["rarity"], "Rose")
+            self.assertNotIn("Sapphire", {c["rarity"] for c in data["results"]})
+            page = self.client.get("/").get_data(as_text=True)
+            self.assertIn('data-counts="favorites,downloads"', page)
+            self.assertNotIn('name="min_chats"', page)
+            self.assertNotIn('value="depth"', page)
+            self.assertIn('value="conversion"', page)
+            rss = self.client.get("/rss")
+            self.assertEqual(rss.status_code, 200)
+
+    def test_catalog_rows_without_depth(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        booru = self.booru()
+        cat = app.Catalog(app.score_catalog, app.rarity, app.topic_rows, (0, 0),
+                          app.discovery_searches, app.favorite_confidence, app.rate_authors,
+                          path=Path(temp.name) / "booru.db", counts=lambda: booru.signals.counts)
+        tags = app.get_seasonal_topic()["tags"].split(",")
+
+        def card(name, favs, views, **extra):
+            raw = booru.card(post(name.lower(), favs, views), Query())
+            return {**raw, "name": name, "topics": tags, "_missing_counts": ["chats", "messages"],
+                    **extra}
+
+        with patch.object(app, "source", booru), patch.object(app, "catalog", cat):
+            cat.ingest([card("Loved", 300, 900), card("Seen", 30, 9000), card("Few", 2, 10),
+                        card("Mid", 60, 1500), card("Writer", 50, 1000)], time.time())
+            rows = {r["id"]: r for r in cat.snapshot(True)["rows"].values()}
+            self.assertFalse(rows["depth"]["cards"])  # no depth signal: no Deep Discoveries
+            self.assertEqual(rows["conversion"]["reason"], "Reliably favorited")
+            self.assertEqual(rows["conversion"]["cards"][0]["name"], "Loved")
+            self.assertEqual(rows["seasonal"]["sort"], "gem_score")  # no messages to sort by
+            self.assertEqual(rows["crown"]["cards"][0]["name"], "Loved")
+            author = rows["authors"]["cards"][0]
+            self.assertEqual(author["views"], 900 + 9000 + 10 + 1500 + 1000)
+            self.assertIsNone(author["smoothed_depth"])
+            home = self.client.get("/api/discovery").json
+            self.assertNotIn("depth", [r["id"] for r in home["rows"]])
 
 
 class SchedulerTests(unittest.TestCase):
