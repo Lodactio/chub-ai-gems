@@ -122,6 +122,8 @@ To search another site, write an adapter:
    - `card(raw, query)` turns one raw card into a Gems card with the keys in `sources.REQUIRED_KEYS`. Report counts the site does not have as 0 and list them in `_missing_counts`.
 3. Run with `GEMS_SOURCE=package.module:ClassName`, or register the class in `sources/__init__.py` and use its `name`.
 
+Notes on the sites we have looked at, with their endpoints, the signals they expose, their crawl rules and our verdicts, are in [`sources/docs/`](sources/docs/). Start a new investigation from [`sources/docs/TEMPLATE.md`](sources/docs/TEMPLATE.md).
+
 Each source keeps its own catalog file, request pacing and ban cooldown, and the gallery's links and labels follow the adapter's `label` and each card's `url`. A search queries every sort in `sorts`, walks pages until results run out (see Discovery below), and merges the pools before scoring, so scores stay relative to the search that produced them. The rarity thresholds are tuned for Chub; a site that reports no downloads will show higher conversion, so expect to adjust `SHINY_*` for it. One process searches one source.
 
 Only point an adapter at listings the site allows automated access to, and that work without your login: never put a personal session token or browser cookie (such as Cloudflare's `cf_clearance`) into a server.
