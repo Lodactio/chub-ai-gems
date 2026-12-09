@@ -1,0 +1,80 @@
+# Card source notes
+
+Gems talks to card sites through the adapters in `sources/` (see the
+"Card sources" section of the main README). This folder records what we
+know about each site before and after an adapter exists, so nobody has to
+re-run the same investigation.
+
+| Folder | Meaning |
+|---|---|
+| [`implemented/`](implemented/) | Has an adapter in `sources/` and ships with Gems. |
+| [`planned/`](planned/) | Investigated, passed the checklist, and has a concrete build plan. |
+| [`investigated/`](investigated/) | Looked at; either still undecided, on hold, or rejected. The verdict says which. |
+
+A note moves between folders as its status changes. Rejected notes stay so
+the reasoning isn't lost.
+
+## Summary
+
+| Source | Status | Signals for the score | Access | Verdict |
+|---|---|---|---|---|
+| [Chub](implemented/chub.md) | Implemented | chats, messages, favorites, downloads | Public JSON search API | Default source |
+| [Character Tavern](planned/charactertavern.md) | Planned | chats, messages, likes | Public SvelteKit page data | Build next, crawl-and-cache |
+| [Saucepan](investigated/saucepan.md) | Investigated | chats, messages, favorites | Public search POST, needs Origin header | Strong candidate, ask first |
+| [Pygmalion](investigated/pygmalion.md) | Investigated | chats, stars, downloads, views (no messages) | Public Connect-RPC, SFW only | Possible, needs a depth-free score |
+| [Wyvern](investigated/wyvern.md) | Investigated | messages, likes, views (no chats) | Public explore API | On hold, AI-crawler opt-out |
+| [Botbooru](investigated/botbooru.md) | Investigated | downloads, favorites, views | Public list endpoint | On hold, robots disallows card paths |
+| [Datacat](investigated/datacat.md) | Investigated | chats, messages, favorites | Anonymous session token, `/api/` disallowed | On hold, mirrors other sites' cards |
+| [JanitorAI](investigated/janitorai.md) | Investigated | chats, messages | Cloudflare challenge on every client | Rejected |
+| [JannyAI](investigated/jannyai.md) | Investigated | none | Meilisearch with scraped key | Rejected |
+
+## Evaluation checklist
+
+Answer each of these in the source's note before writing an adapter.
+
+1. **Permission.** What do robots.txt, the terms and any content signals say?
+   Is there a documented or public API? We do not bypass bot protection
+   (Cloudflare challenges, captchas), we do not use personal session tokens
+   or `cf_clearance` cookies in a server, and we respect `Disallow`.
+2. **Access.** Which endpoint, which method, what authentication? Does it
+   work anonymously from a plain HTTP client?
+3. **Enumeration.** Can we list cards by a useful sort, with paging and a
+   total count? What page size and how many pages?
+4. **Signals.** Which engagement counts are exposed per card? Gems needs a
+   depth signal (messages per chat) and a conversion signal (favorites or
+   likes per exposure). Note which ones are missing.
+5. **Exposure.** What should the conversion denominator be on this site
+   (chats, views, downloads)?
+6. **Filtering.** Text search, tags (include, exclude, match all), NSFW,
+   date range, author, forks.
+7. **Card mapping.** How each field in `sources.base.REQUIRED_KEYS` is
+   filled, and the canonical URL of a card.
+8. **Load.** Requests needed for a full discovery pass, and the pace we'll
+   use. Default: the shared `UpstreamGate`, 500 ms minimum spacing, ban
+   cooldown on 403 or a challenge.
+9. **Content.** Does the site host original cards, or copies of other
+   sites' cards? Mirrors would create duplicates and can carry definitions
+   their authors hid.
+
+## Scoring across sources
+
+The Gem Score and the rarity thresholds (depth >= 30 for Sapphire,
+conversion >= 0.15 for Rose) were tuned on Chub. Medians are taken
+per pool, so the score itself adapts to a new source. The thresholds do
+not. Before a second source ships, adapters should declare which signals
+they provide and what counts as exposure, and the score should fall back
+cleanly when a signal is missing (for example Pygmalion has no message
+counts, Wyvern has no chat counts).
+
+## Provenance
+
+Each fact in a note is marked:
+
+- **[verified]**: fetched directly by us, with the date.
+- **[extension]**: read from the source code of
+  [SillyTavern-CharacterLibrary](https://github.com/Sillyanonymous/SillyTavern-CharacterLibrary)
+  v7.2.4 (2026-11-20), which talks to many of these sites. Treat as likely
+  but unconfirmed: sites change.
+- **[user]**: observed by the maintainer in a browser.
+
+Use [`TEMPLATE.md`](TEMPLATE.md) for a new site.
