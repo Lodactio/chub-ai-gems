@@ -43,6 +43,7 @@ instead. Record the answer, with its date and source, in the site's note.
 | [Wyvern](investigated/wyvern.md) | Investigated | messages, likes, views (no chats) | Public explore API | Blocked: terms prohibit automated access without written permission |
 | [Botbooru](investigated/botbooru.md) | Investigated | downloads, favorites, views (no chats or messages) | Anonymous JSON list endpoint, not disallowed | Best candidate: terms allow it; needs depth-free scoring; courtesy note to admin |
 | [Datacat](investigated/datacat.md) | Investigated | chats, messages, favorites | Anonymous session token, `/api/` disallowed | On hold, mirrors other sites' cards |
+| [RisuRealm](investigated/risurealm.md) | Investigated | downloads only, rounded ("20.9k") | Undocumented page data; only download is documented | Rejected: nothing to score, terms allow documented APIs only |
 | [JanitorAI](investigated/janitorai.md) | Investigated | chats, messages | Cloudflare challenge on every client | Rejected |
 | [JannyAI](investigated/jannyai.md) | Investigated | none | Meilisearch with scraped key | Rejected |
 
