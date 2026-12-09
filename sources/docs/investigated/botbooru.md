@@ -28,6 +28,15 @@ Disallow: /api/
   does not prefix `/posts/`. Using it would still go against the file's
   evident intent.
 
+[verified 2026-12-09] The terms at <https://botbooru.com/tos> say nothing
+about automated access, scraping or bots.
+
+- They do reserve the right to "block IP addresses or other access
+  patterns that appear abusive".
+- They describe the site as largely an archive of other creators' cards.
+- Anonymous visitors get a limited, SFW-only view.
+- So robots.txt is the binding signal here.
+
 ## Access
 
 [extension]

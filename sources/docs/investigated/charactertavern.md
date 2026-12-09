@@ -1,11 +1,15 @@
 # Character Tavern
 
-- **Status:** planned (next adapter: `sources/charactertavern.py`)
+- **Status:** investigated, blocked by the terms of service pending
+  permission
 - **Site:** <https://character-tavern.com>
 - **Last checked:** 2026-12-09
-- **Verdict:** build it, as a slow crawl into a local index rather than a
-  live search proxy. It is the only other site found so far that exposes
-  both chats and messages per card, so depth works as on Chub.
+- **Verdict:**
+  - Do not build without written permission. The terms of service prohibit
+    automated access.
+  - Technically it is the best fit found after Chub: it exposes both chats
+    and messages per card, so depth works as on Chub.
+  - The build plan below is ready if Character Tavern agrees.
 
 ## Permission
 
@@ -22,7 +26,20 @@ Sitemap: https://character-tavern.com/sitemap.xml
   Their SvelteKit `__data.json` endpoints are the page data those pages load.
 - `/api/` is off limits. That rules out `/api/search/cards`, which the
   SillyTavern extension uses; it also returned a 404 HTML page to us.
-- Not yet read: the terms of service. Read them before shipping.
+[verified 2026-12-09] The terms of service at
+<https://character-tavern.com/legal/tos> say, in section 4, "Technical
+Ground Rules":
+
+> **No bots.** Fair use applies to everything. Automated access is
+> prohibited, abuse determination is at administrator discretion, and
+> violations result in immediate access termination.
+
+Section 5, "Don't Do This", lists "Automate access without permission".
+
+robots.txt allowing a path does not override this. Any adapter, live or
+crawling, is automated access. The phrase "without permission" leaves the
+door open: ask first. Contact points are the Discord
+(<https://link.character-tavern.com/discord>) and r/charactertavern.
 
 ## Access
 
@@ -99,7 +116,13 @@ The adapter keeps a local index instead, filled slowly in the background,
 and answers `fetch()` from it. The `Source` contract does not change: the
 app sees `fetch()` returning cards with counts, as it does for Chub.
 
-## Plan
+## Plan, if permission is granted
+
+What to ask for: permission for a read-only, rate-limited client that
+fetches public card pages (or, better, an export or an official endpoint
+with counts), named in its User-Agent, linking every card back to
+Character Tavern.
+
 
 1. **Parser.** Write a small devalue decoder for `__data.json`.
    - Each object maps keys to indices into a flat data array.
@@ -151,9 +174,9 @@ app sees `fetch()` returning cards with counts, as it does for Chub.
 
 ## Open questions
 
-- Is a cached copy of the counts acceptable under the terms of service?
-  If the site offers or would offer an export or an official API, use that
-  instead.
+- Will Character Tavern permit a read-only client at all? If so, would
+  they prefer an export or an official endpoint with counts, so we don't
+  need a crawl?
 - The search `sort` options other than `best` have not been listed yet.
   Newest first would make step 2 cheaper.
 - Does the sitemap leave out NSFW cards, which would explain 4,415 against

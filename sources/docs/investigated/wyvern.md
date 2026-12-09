@@ -1,13 +1,14 @@
 # Wyvern
 
-- **Status:** investigated, on hold
+- **Status:** investigated, blocked by the terms of service pending
+  permission
 - **Site:** <https://app.wyvern.chat>
 - **Last checked:** 2026-12-09
 - **Verdict:**
-  - The API itself is usable: public, anonymous for SFW, with good sorts.
-  - The site's content signals forbid AI training and block AI crawlers.
-    Gems is not an AI crawler and does not train on cards. Even so, the
-    site's intent is restrictive enough that we should ask before building.
+  - The terms of service prohibit automated access without prior written
+    permission, and warn of legal action. Do not build without permission.
+  - Technically the API is usable: public, anonymous for SFW, with good
+    sorts.
   - There is no chat count, so depth has to come from messages / views.
 
 ## Permission
@@ -22,8 +23,21 @@ Allow: /
 - It also disallows named AI crawlers, ClaudeBot among them.
 - `search=yes` and `use=reference` fit a search and discovery tool that
   links back to the card. `ai-train=no` does not apply to Gems.
-- The crawler blocks are aimed at AI agents. That makes building this from
-  an AI-assisted workflow awkward. Ask the site.
+- The crawler blocks are aimed at AI agents.
+
+[verified 2026-12-09] The terms at <https://app.wyvern.chat/policy>,
+section 3A, "Automated Access & Scraping", define automated access as any
+software that "issue[s] requests to WyvernChat without a live user manually
+initiating each action in real time".
+
+- Automated access is prohibited "except where we have granted prior
+  written permission". That explicitly includes using a crawler to "access,
+  query, copy, or monitor ... character cards" and harvesting content
+  programmatically.
+- The only exceptions are standard search-engine indexing and
+  accessibility tools.
+- Violations may lead to "rate limiting, IP blocking, account suspension,
+  and/or legal action under applicable computer-misuse laws".
 
 ## Access
 
@@ -65,6 +79,6 @@ GET https://api.wyvern.chat/exploreSearch/characters
 
 ## Open questions
 
-- Ask Wyvern whether a non-training discovery index is welcome.
+- Ask Wyvern for written permission for a read-only discovery client.
 - What is the total-count field, and what does it give for paging?
 - What is the card URL pattern?

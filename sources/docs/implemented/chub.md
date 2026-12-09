@@ -70,5 +70,7 @@ browser User-Agent; see open questions.
 
 - The adapter sends a Chrome User-Agent. An honest one naming the project
   would be more polite. Test whether Chub accepts it before switching.
-- Re-read Chub's robots.txt and terms from an unblocked connection and
-  record them here.
+- Re-read Chub's robots.txt and terms of service from an unblocked
+  connection and record them here. Three of the four other candidate sites
+  whose terms we could read prohibit automated access, so check that Chub's
+  terms allow what Gems does.

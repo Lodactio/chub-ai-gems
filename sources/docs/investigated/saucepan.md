@@ -8,13 +8,17 @@
     with a server-side total count.
   - Its search API is anonymous, but browser-scoped: it expects the site's
     own `Origin`.
-  - Ask Saucepan before building it.
+  - Read its terms (behind an age gate) and ask Saucepan before building it.
 
 ## Permission
 
 - [verified 2026-12-09] `saucepan.ai/robots.txt` returns 404. There are no
   stated rules either way.
-- Not yet read: the terms of service.
+- Not yet read: the terms of service. [verified 2026-12-09] `/terms` is a
+  JavaScript page behind an 18+ age confirmation, so a plain fetch gets no
+  text. Read it in a browser before anything else.
+  - Character Tavern, Pygmalion and Wyvern all turned out to prohibit
+    automated access in their terms, so assume Saucepan might too.
 - The API expects `Origin: https://saucepan.ai`. The SillyTavern extension
   routes it through its own `cl-helper` proxy for that reason [extension].
 - Setting that header from a server works technically. It is still a
@@ -85,6 +89,8 @@ Content-Type: application/json
    says to.
 
 ## Open questions
+
+- What do the terms of service say about automated access?
 
 - Verify the request and response directly. Everything above is from the
   extension's code.
