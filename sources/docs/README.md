@@ -38,10 +38,10 @@ instead. Record the answer, with its date and source, in the site's note.
 |---|---|---|---|---|
 | [Chub](implemented/chub.md) | Implemented | chats, messages, favorites, downloads | Public JSON search API | Default source |
 | [Character Tavern](investigated/charactertavern.md) | Investigated | chats, messages, likes | Public SvelteKit page data | Blocked: terms prohibit automated access; ask permission |
-| [Saucepan](investigated/saucepan.md) | Investigated | chats, messages, favorites | Public search POST, needs Origin header | Best remaining candidate; terms unread (age-gated); ask first |
+| [Saucepan](investigated/saucepan.md) | Investigated | chats, messages, favorites | Public search POST, needs Origin header | Strong signals; terms unread (age-gated); ask first |
 | [Pygmalion](investigated/pygmalion.md) | Investigated | chats, stars, downloads, views (no messages) | Public Connect-RPC, SFW only | Blocked: terms prohibit bots and scrapers; ask permission |
 | [Wyvern](investigated/wyvern.md) | Investigated | messages, likes, views (no chats) | Public explore API | Blocked: terms prohibit automated access without written permission |
-| [Botbooru](investigated/botbooru.md) | Investigated | downloads, favorites, views | Public list endpoint | On hold: robots disallows card paths (terms are silent) |
+| [Botbooru](investigated/botbooru.md) | Investigated | downloads, favorites, views (no chats or messages) | Anonymous JSON list endpoint, not disallowed | Best candidate: terms allow it; needs depth-free scoring; courtesy note to admin |
 | [Datacat](investigated/datacat.md) | Investigated | chats, messages, favorites | Anonymous session token, `/api/` disallowed | On hold, mirrors other sites' cards |
 | [JanitorAI](investigated/janitorai.md) | Investigated | chats, messages | Cloudflare challenge on every client | Rejected |
 | [JannyAI](investigated/jannyai.md) | Investigated | none | Meilisearch with scraped key | Rejected |
