@@ -891,6 +891,86 @@ class MissingCountsTests(unittest.TestCase):
             self.assertNotIn("depth", [r["id"] for r in home["rows"]])
 
 
+class SnapshotTests(unittest.TestCase):
+    """Snapshots are rebuilt off the request path, and kept while unchanged."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "catalog.db"
+        env = patch.dict(os.environ, GEMS_ROTATION_SECONDS="999999999")  # no rotation mid-test
+        env.start()
+        self.addCleanup(env.stop)
+
+    def catalog(self, background):
+        cat = app.Catalog(app.calculate_gem_scores, app.rarity, app.topic_rows, (5, 20),
+                          path=self.path, background=background)
+        cat.ingest([fixture()], time.time())
+        return cat
+
+    def later(self, seconds):
+        return patch("discovery.time.time", return_value=time.time() + seconds)
+
+    def test_unchanged_snapshot_is_kept_while_idle(self):
+        cat = self.catalog(background=False)
+        first = cat.snapshot(True)["version"]
+        with self.later(3600):  # an hour without visitors or ingests
+            self.assertEqual(cat.snapshot(True)["version"], first)
+            self.assertIsNotNone(cat.snapshot(True, first))
+
+    def test_superseded_snapshots_expire_but_the_newest_stays(self):
+        cat = self.catalog(background=False)
+        old = cat.snapshot(True)["version"]
+        cat.ingest([fixture("Other")], time.time())
+        with self.later(31):
+            new = cat.snapshot(True)["version"]
+            self.assertNotEqual(new, old)
+            self.assertIsNotNone(cat.snapshot(True, old))  # open pages keep paging
+        with self.later(31 + 901):
+            self.assertIsNone(cat.snapshot(True, old))
+            self.assertEqual(cat.snapshot(True)["version"], new)
+
+    def test_outdated_snapshot_is_served_while_one_rebuild_runs(self):
+        cat = self.catalog(background=True)
+        first = cat.snapshot(True)  # nothing to serve yet: this one waits for a build
+        self.assertEqual([c["name"] for c in first["cards"]], ["Card"])
+        cat.ingest([fixture("Other")], time.time())
+        release, started = threading.Event(), threading.Event()
+        compute = cat.compute
+        calls = []
+
+        def slow(*args):
+            calls.append(args)
+            started.set()
+            release.wait(5)
+            return compute(*args)
+
+        with patch.object(cat, "compute", side_effect=slow), self.later(31):
+            served = [cat.snapshot(True) for _ in range(3)]
+            self.assertTrue(started.wait(5))
+            self.assertTrue(all(s is first for s in served))  # no request waited
+            self.assertEqual(len(calls), 1)  # one rebuild, however many requests
+            self.assertIsNotNone(cat.snapshot(True, first["version"]))  # lock not held
+            release.set()
+            for _ in range(100):
+                if not cat.rebuilding:
+                    break
+                time.sleep(0.02)
+            fresh = cat.snapshot(True)
+        self.assertEqual(sorted(c["name"] for c in fresh["cards"]), ["Card", "Other"])
+
+    def test_warm_builds_both_settings_in_the_background(self):
+        cat = self.catalog(background=True)
+        cat.warm()
+        for _ in range(100):
+            if len(cat.snapshots) == 2 and not cat.rebuilding:
+                break
+            time.sleep(0.02)
+        self.assertEqual(sorted(adult for adult, _ in cat.snapshots), [False, True])
+        cat.warm()  # already built: nothing more to do
+        self.assertFalse(cat.rebuilding)
+
+
 class SchedulerTests(unittest.TestCase):
     def test_fifo_coalescing_detach_expiry_and_capacity(self):
         started, release = threading.Event(), threading.Event()

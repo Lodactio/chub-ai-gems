@@ -790,6 +790,9 @@ gate.label = source.label
 catalog = Catalog(score_catalog, rarity, topic_rows, catalog_minima(),
                   discovery_searches, favorite_confidence, rate_authors,
                   counts=lambda: source.signals.counts,
+                  # Serve the current snapshot while a changed catalog rebuilds,
+                  # so no page load waits seconds for a rebuild.
+                  background=True,
                   path=os.getenv("GEMS_CATALOG_PATH") or (
                       "data/discovery.sqlite3" if source.name == "chub"
                       else f"data/discovery-{source.name}.sqlite3"))
@@ -801,6 +804,7 @@ refresher = Refresher(scheduler, catalog, discovery_searches, SEARCH_CACHE_TTL, 
 def start_discovery_refresh():
     """Queue the discovery searches now and again as each one's cache expires."""
     if os.environ.get("GEMS_DISCOVERY_REFRESH", "true").strip().lower() in ("1", "true", "yes", "on"):
+        catalog.warm()  # build both snapshots before the first visitor asks
         refresher.start()
 
 
