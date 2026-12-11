@@ -505,6 +505,13 @@ async function results() {
   if (catalogMode) {
     const p = new URLSearchParams(params);
     for (const k of ["row", "source", "version"]) p.delete(k);
+    // A topic row's own search (its tags, query and exclusions): filters added
+    // on this page stay, and tags are combined.
+    for (const [k, v] of Object.entries(data.search || {})) {
+      if (k === "topics" && p.get(k))
+        p.set(k, [...new Set([...v.split(","), ...p.get(k).split(",")])].join(","));
+      else if (!p.get(k)) p.set(k, v);
+    }
     $("stats").append(" · ", link("Search all " + SOURCE + " ↗", searchURL(p)));
   }
   $("status").textContent = total

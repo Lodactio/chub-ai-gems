@@ -364,6 +364,19 @@ class CatalogTests(unittest.TestCase):
         crown = self.client.get("/api/catalog?row=crown").json["results"]
         self.assertEqual(crown[0]["name"], "Quiet gem")
 
+    def test_row_search_all_link_runs_the_rows_own_search(self):
+        self.cat.ingest([fixture()], time.time())
+        crown = self.client.get("/api/catalog?row=crown").json
+        self.assertIsNone(crown["search"])  # catalog-wide rows search everything
+        for row, topic in app.topic_rows():
+            with self.subTest(row):
+                search = self.client.get("/api/catalog", query_string={"row": row}).json["search"]
+                self.assertEqual(search.get("topics", "").lower(),
+                                 ",".join(t.strip() for t in topic["tags"].split(",")).lower())
+                # Same key as the row's discovery search: the click is a cache hit.
+                with app.app.test_request_context("/api/query", query_string=search):
+                    self.assertEqual(app.parameters()[0], app.topic_key(topic))
+
     def test_seasonal_preview_is_strict_top_order(self):
         tags = app.get_seasonal_topic()["tags"].split(",")
         cards = [
