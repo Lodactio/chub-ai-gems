@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import math
 import statistics
 import os
@@ -16,6 +17,8 @@ from pathlib import Path
 
 from search_queue import Busy, setting
 
+
+log = logging.getLogger("gems.catalog")
 
 # z for the 95% lower bound used to rank Instant Favorites.
 CONVERSION_CONFIDENCE_Z = 1.96
@@ -124,7 +127,7 @@ def public(card):
 class Catalog:
     def __init__(
         self, score, rarity, topics, minima, searches=None, confidence=None, authors=None,
-        path=None, counts=None,
+        path=None, counts=None, background=False,
     ):
         self.score, self.rarity, self.topics, self.minima = (
             score,
@@ -144,6 +147,10 @@ class Catalog:
         self.lock = threading.Lock()
         self.snapshots = {}
         self.revision = 0
+        # Serve an outdated snapshot while a new one builds (see snapshot()).
+        self.background = background
+        self.rebuilding = set()
+        self.building = {True: threading.Lock(), False: threading.Lock()}
 
     def connect(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -260,81 +267,150 @@ class Catalog:
         with self.lock:
             self.revision += 1
 
-    def snapshot(self, allow_adult, version=None):
-        now = time.time()
+    def current(self, snap, now):
+        """Whether a snapshot still shows the catalog: same rotation window, and
+        no change since it was built (or built under 30 s ago, so a burst of
+        ingests does not rebuild it on every request)."""
         today = datetime.fromtimestamp(now, timezone.utc).date()
         bucket = int(now // setting("ROTATION_SECONDS", 21600))
+        return snap["epoch"] == (today, bucket) and (
+            snap["revision"] == self.revision
+            or (snap["cards"] and now - snap["built"] < 30)
+        )
+
+    def newest(self, allow_adult):
+        mine = [s for (adult, _), s in self.snapshots.items() if adult == allow_adult]
+        return mine[-1] if mine else None
+
+    def snapshot(self, allow_adult, version=None):
+        """The catalog's discovery view for one content setting.
+
+        Building one reads, scores and ranks every catalog card, which takes
+        seconds for a large catalog. With background=True a request never waits
+        for that once a snapshot exists: an outdated snapshot is served while a
+        new one is built in a background thread. Only the very first request
+        (before warm() finishes) waits for a build.
+        """
+        now = time.time()
         with self.lock:
+            # Superseded snapshots stay 15 minutes so pages already open on them
+            # can keep paging; the newest one per setting is kept until replaced.
+            newest = {id(self.newest(adult)) for adult in (True, False)}
             for key, snap in list(self.snapshots.items()):
-                if now - snap["built"] > 900:
+                if id(snap) not in newest and now - snap["built"] > 900:
                     del self.snapshots[key]
             if version:
                 return self.snapshots.get((allow_adult, version))
-            for (adult, _), snap in reversed(self.snapshots.items()):
-                if (
-                    adult == allow_adult
-                    and snap["epoch"] == (today, bucket)
-                    and (
-                        snap["revision"] == self.revision
-                        or (snap["cards"] and now - snap["built"] < 30)
-                    )
-                ):
-                    return snap
-            with closing(self.connect()) as db:
-                cards = []
-                for seen, raw in db.execute(
-                    "SELECT last_seen,record FROM cards WHERE last_seen>=? ORDER BY path",
-                    (now - setting("RETENTION_DAYS", 365) * 86400,),
-                ):
-                    c = json.loads(raw)
-                    if not allow_adult and c.get("nsfw") is not False:
-                        continue
-                    c["last_seen"] = seen
-                    c["days_old"] = age(c.get("created_at"), today)
-                    c["_tags"] = {s.strip().casefold() for s in c.get("topics", [])}
-                    c["_text"] = " ".join(
-                        [c["name"], c.get("tagline", ""), c["author_path"], *c["_tags"]]
-                    ).casefold()
-                    cards.append(c)
-                recorded = {}
-                for row, key, members in db.execute(
-                    "SELECT row,key,members FROM searches"
-                ):
-                    members = json.loads(members)
-                    if isinstance(members, list):  # recorded before scores were kept
-                        members = dict.fromkeys(members, {})
-                    recorded[row] = (key, members)
-            # Each card keeps the score from the search that last observed it.
-            # Only records that never carried one are scored, as their own pool.
-            unscored = [c for c in cards if "gem_score" not in c]
-            if unscored:
-                self.score(unscored)
-            for c in cards:
-                c["rarity"] = self.rarity(c)
-            cards.sort(key=lambda c: -c["gem_score"])
-            rows = self.build_rows(cards, recorded)
-            seed = random.Random(bucket)
-            seed.shuffle(rows)
-            rows.sort(key=lambda row: not row.get("seasonal"))
-            token = f"{int(now * 1000):x}-{self.revision:x}"
-            snap = dict(
-                version=token,
-                built=now,
-                revision=self.revision,
-                epoch=(today, bucket),
-                rows={r["id"]: r for r in rows},
-                cards=cards,
-            )
-            snap["home"] = self.home(snap)
-            self.snapshots[allow_adult, token] = snap
-            # Keep only the newest few per content setting: each holds a full
-            # copy of the catalog. A page of an evicted version gets 410 and
-            # the browser reloads the current snapshot.
-            kept = setting("SNAPSHOTS_KEPT", 2)
-            mine = [k for k in self.snapshots if k[0] == allow_adult]
-            for old in mine[:-kept]:
-                del self.snapshots[old]
+            snap = self.newest(allow_adult)
+            if snap and self.current(snap, now):
+                return snap
+            if snap and self.background:
+                self.rebuild_later(allow_adult)
+                return snap
+        return self.build(allow_adult)
+
+    def warm(self):
+        """Build both snapshots in the background (at startup), so the first
+        visitors do not wait for them."""
+        with self.lock:
+            for adult in (True, False):
+                if self.newest(adult) is None:
+                    self.rebuild_later(adult)
+
+    def rebuild_later(self, allow_adult):
+        """Start one background build for this setting (caller holds self.lock)."""
+        if allow_adult in self.rebuilding:
+            return
+        self.rebuilding.add(allow_adult)
+
+        def run():
+            try:
+                self.build(allow_adult)
+            except Exception:
+                log.exception("Catalog snapshot build failed")
+            finally:
+                with self.lock:
+                    self.rebuilding.discard(allow_adult)
+
+        threading.Thread(target=run, name="catalog-snapshot", daemon=True).start()
+
+    def build(self, allow_adult):
+        """Build and keep a new snapshot. One build per setting at a time; the
+        catalog lock is not held while building, so ingests, version lookups and
+        the current snapshot stay available meanwhile."""
+        with self.building[allow_adult]:
+            with self.lock:
+                snap = self.newest(allow_adult)
+                if snap and self.current(snap, time.time()):
+                    return snap  # built by another thread while this one waited
+                revision = self.revision
+            started = time.perf_counter()
+            snap = self.compute(allow_adult, revision)
+            with self.lock:
+                self.snapshots[allow_adult, snap["version"]] = snap
+                # Keep only the newest few per content setting: each holds a
+                # full copy of the catalog. A page of an evicted version gets
+                # 410 and the browser reloads the current snapshot.
+                kept = setting("SNAPSHOTS_KEPT", 2)
+                mine = [k for k in self.snapshots if k[0] == allow_adult]
+                for old in mine[:-kept]:
+                    del self.snapshots[old]
+            log.info("Built %s catalog snapshot: %d cards in %.1fs",
+                     "full" if allow_adult else "safe-mode", len(snap["cards"]),
+                     time.perf_counter() - started)
             return snap
+
+    def compute(self, allow_adult, revision):
+        now = time.time()
+        today = datetime.fromtimestamp(now, timezone.utc).date()
+        bucket = int(now // setting("ROTATION_SECONDS", 21600))
+        with closing(self.connect()) as db:
+            cards = []
+            for seen, raw in db.execute(
+                "SELECT last_seen,record FROM cards WHERE last_seen>=? ORDER BY path",
+                (now - setting("RETENTION_DAYS", 365) * 86400,),
+            ):
+                c = json.loads(raw)
+                if not allow_adult and c.get("nsfw") is not False:
+                    continue
+                c["last_seen"] = seen
+                c["days_old"] = age(c.get("created_at"), today)
+                c["_tags"] = {s.strip().casefold() for s in c.get("topics", [])}
+                c["_text"] = " ".join(
+                    [c["name"], c.get("tagline", ""), c["author_path"], *c["_tags"]]
+                ).casefold()
+                cards.append(c)
+            recorded = {}
+            for row, key, members in db.execute(
+                "SELECT row,key,members FROM searches"
+            ):
+                members = json.loads(members)
+                if isinstance(members, list):  # recorded before scores were kept
+                    members = dict.fromkeys(members, {})
+                recorded[row] = (key, members)
+        # Each card keeps the score from the search that last observed it.
+        # Only records that never carried one are scored, as their own pool.
+        unscored = [c for c in cards if "gem_score" not in c]
+        if unscored:
+            self.score(unscored)
+        for c in cards:
+            c["rarity"] = self.rarity(c)
+        cards.sort(key=lambda c: -c["gem_score"])
+        rows = self.build_rows(cards, recorded)
+        seed = random.Random(bucket)
+        seed.shuffle(rows)
+        rows.sort(key=lambda row: not row.get("seasonal"))
+        token = f"{int(now * 1000):x}-{revision:x}"
+        snap = dict(
+            version=token,
+            built=now,
+            revision=revision,
+            epoch=(today, bucket),
+            rows={r["id"]: r for r in rows},
+            cards=cards,
+        )
+        snap["home"] = self.home(snap)
+        return snap
 
     def build_rows(self, cards, recorded=None):
         recorded = recorded or {}
