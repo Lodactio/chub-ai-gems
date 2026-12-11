@@ -673,6 +673,12 @@ def execute(job):
 
         try:
             catalog.ingest(processed, now, cache_key)
+            # A search that is a discovery row's own search (a row's "Search all"
+            # link runs exactly that) is the row's result too: record it now, so
+            # the row shows it instead of waiting for the background refresh.
+            for row, key in discovery_searches():
+                if key == cache_key:
+                    catalog.record_search(row, key, processed, now)
         except Exception:
             app.logger.exception("Discovery ingestion failed")
         return new_entry

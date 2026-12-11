@@ -377,6 +377,24 @@ class CatalogTests(unittest.TestCase):
                 with app.app.test_request_context("/api/query", query_string=search):
                     self.assertEqual(app.parameters()[0], app.topic_key(topic))
 
+    def test_a_rows_own_search_becomes_the_rows_result(self):
+        topic = app.get_seasonal_topic()
+        search = app.row_search("seasonal")
+        # Cards Chub's search found but the local fallback would not: no query
+        # words in their name or tags.
+        nodes = [dict(id=i, fullPath=f"elf/card-{i}", name=f"Card {i}", topics=["holiday"],
+                      n_favorites=10 + i, nChats=40, nMessages=900, starCount=30,
+                      createdAt="2025-01-01T00:00:00Z") for i in range(30)]
+        with patch.object(app.source, "fetch", side_effect=[(nodes, 30)] + [([], 30)] * 100):
+            results = self.client.get("/api/query", query_string=search).json["results"]
+        self.assertEqual(len(results), 30)
+        self.cat.snapshots.clear()
+        row = self.client.get("/api/catalog?row=seasonal&limit=60").json
+        self.assertEqual(row["total"], 30)
+        # The background refresher counts the row as refreshed.
+        refresher = Refresher(Mock(), self.cat, app.discovery_searches, app.SEARCH_CACHE_TTL)
+        self.assertNotIn("seasonal", [r for r, _ in refresher.due()[0]])
+
     def test_seasonal_preview_is_strict_top_order(self):
         tags = app.get_seasonal_topic()["tags"].split(",")
         cards = [
