@@ -58,6 +58,9 @@ SEARCH_CACHE_TTL = 86400  # 24 hours, in seconds
 SEARCH_CACHE_MAX = 400  # entries aka full searches, caches X max individual searches
 SEARCH_CACHE_STALE_TTL_MULTIPLIER = 2
 DISCOVERY_CATALOG_ROW = "catalog"  # full search that seeds the catalog-wide rows
+# The same search in safe mode: the source marks the cards it returns as safe,
+# which is what fills the safe-mode home (Chub sends no per-card NSFW flag).
+DISCOVERY_SAFE_ROW = "catalog-safe"
 
 # Request validation and RSS
 QUERY_MAX_LENGTH = 200
@@ -727,6 +730,7 @@ def catalog_minima():
 def discovery_searches():
     """Every landing-page discovery search: the catalog-wide pool, then each topic row."""
     return [(DISCOVERY_CATALOG_ROW, ('', '', True, 0, 0, 0, True, frozenset(), None, None, '')),
+            (DISCOVERY_SAFE_ROW, ('', '', True, 0, 0, 0, False, frozenset(), None, None, '')),
             *((row, topic_key(topic)) for row, topic in topic_rows())]
 
 

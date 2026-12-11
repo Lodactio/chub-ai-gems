@@ -135,6 +135,27 @@ class SourceTests(unittest.TestCase):
         self.assertTrue(set(sources.REQUIRED_KEYS) <= set(sample))
         self.assertEqual(sample["_missing_counts"], ["messages", "downloads"])
 
+    def test_chub_marks_adult_tags_and_trusts_its_safe_mode(self):
+        chub = sources.load("chub", UpstreamGate())
+
+        def nsfw(topics, safe_search=False, **raw):
+            node = dict(fullPath="a/b", name="B", topics=topics, **raw)
+            return chub.card(node, Query(nsfw=not safe_search))["nsfw"]
+
+        for tags in (["NSFW"], ["Female", "Netori"], ["SFW <-> NSFW"], ["NSFW <—> SFW"],
+                     ["nsfl"], ["Breeding"], ["BBC"], ["ntr"]):
+            with self.subTest(tags):
+                self.assertTrue(nsfw(tags))
+                self.assertTrue(nsfw(tags, safe_search=True))  # the tag wins
+        self.assertIsNone(nsfw(["Female", "Romance"]))  # untagged is not proof of safe
+        self.assertFalse(nsfw(["Female", "Romance"], safe_search=True))
+        self.assertFalse(nsfw(["NSFW"], nsfw=False))  # an explicit flag is kept
+        with patch.dict(os.environ, GEMS_NSFW_TAGS="Spicy, After Dark"):
+            self.assertTrue(nsfw(["after-dark"]))
+            self.assertIsNone(nsfw(["NSFW"]))
+        safe = dict(app.discovery_searches())[app.DISCOVERY_SAFE_ROW]
+        self.assertEqual(safe, ("", "", True, 0, 0, 0, False, frozenset(), None, None, ""))
+
     def test_chub_sends_query_fields_as_its_parameters(self):
         chub = sources.load("chub", UpstreamGate())
         params = chub.params(Query(text="elf", tags=("fantasy", "magic"), match_all=True,
@@ -593,6 +614,18 @@ class CatalogTests(unittest.TestCase):
                 delays.append(refresher.failed[row] - before)
         self.assertAlmostEqual(delays[1], 2 * delays[0], delta=2)
         self.assertAlmostEqual(delays[2], 4 * delays[0], delta=2)
+
+    def test_safe_search_fills_safe_mode_and_the_mark_is_kept(self):
+        now = time.time()
+        # The catalog-wide search sees everything with unknown classification...
+        self.cat.ingest([fixture("Quiet", nsfw=None), fixture("Spicy", nsfw=True)], now - 2)
+        self.assertFalse(self.cat.snapshot(False)["cards"])
+        # ...the safe-mode search marks what Chub considers safe...
+        self.cat.ingest([fixture("Quiet", nsfw=False)], now - 1)
+        # ...and a later all-content search does not undo it.
+        self.cat.ingest([fixture("Quiet", nsfw=None)], now)
+        self.cat.snapshots.clear()
+        self.assertEqual([c["name"] for c in self.cat.snapshot(False)["cards"]], ["Quiet"])
 
     def test_only_newest_snapshots_are_kept(self):
         self.cat.ingest([fixture()], time.time())

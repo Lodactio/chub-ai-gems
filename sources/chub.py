@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import re
 from urllib.parse import quote
 
 import requests
@@ -17,6 +19,25 @@ HEADERS = {
                   "AppleWebKit/537.36 (KHTML, like Gecko) "
                   "Chrome/119.0.0.0 Safari/537.36"
 }
+# Tags that mark a card as adult. Chub's search results carry no NSFW flag per
+# card, but most adult cards carry one of these tags. A card without them is not
+# necessarily safe: only Chub's own safe-mode search says that (see card()).
+# GEMS_NSFW_TAGS replaces the list (comma-separated).
+NSFW_TAGS = ("nsfw", "nsfl", "ntr", "netori", "nsfw <-> sfw", "sfw <-> nsfw", "smut",
+             "hentai", "breeding", "porn", "bbc")
+
+
+def tag_key(tag):
+    """Compare tags by letters and digits only: "SFW <-> NSFW" == "sfw<—>nsfw"."""
+    return re.sub(r"[\W_]+", "", str(tag).casefold())
+
+
+def nsfw_tags():
+    raw = os.getenv("GEMS_NSFW_TAGS")
+    names = raw.split(",") if raw is not None else NSFW_TAGS
+    return {tag_key(t) for t in names if tag_key(t)}
+
+
 # Gems card field -> Chub search field
 COUNTS = (("favorites", "n_favorites"), ("chats", "nChats"),
           ("messages", "nMessages"), ("downloads", "starCount"))
@@ -82,11 +103,17 @@ class ChubSource(Source):
         if not path:
             return None
         nsfw = raw.get("nsfw")
+        topics = raw.get("topics", []) or []
+        if not isinstance(nsfw, bool):
+            if nsfw_tags() & {tag_key(t) for t in topics}:
+                nsfw = True  # an adult tag, even in a safe-mode search
+            elif not query.nsfw:
+                nsfw = False  # Chub's safe-mode search only returns cards it considers safe
+            else:
+                nsfw = None  # unknown: kept out of safe mode
         card = {
             "id": raw.get("id"),
-            # Unknown classification stays None, except in a safe-mode search,
-            # where Chub only returned cards it considers safe.
-            "nsfw": nsfw if isinstance(nsfw, bool) else (False if not query.nsfw else None),
+            "nsfw": nsfw,
             "is_fork": bool(raw.get("forkedFrom") or raw.get("isFork")),
             "name": raw.get("name") or "Untitled",
             "tagline": raw.get("tagline", ""),
@@ -95,7 +122,7 @@ class ChubSource(Source):
             "url": CARD_URL + quote(path, safe="/"),
             "avatar_url": raw.get("avatar_url", ""),
             "created_at": raw.get("createdAt") or "",
-            "topics": raw.get("topics", []) or [],
+            "topics": topics,
             "_missing_counts": [name for name, field in COUNTS if raw.get(field) is None],
         }
         for name, field in COUNTS:
