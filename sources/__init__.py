@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import importlib
 
-from .base import REQUIRED_KEYS, Query, Source
+from .base import COUNT_KEYS, REQUIRED_KEYS, Query, Signals, Source
 from .chub import ChubSource
 
 SOURCES = {ChubSource.name: ChubSource}
@@ -27,7 +27,9 @@ def load(name, gate):
         raise ValueError(f"Unknown GEMS_SOURCE {name!r}; known: {', '.join(SOURCES)}")
     if not (isinstance(cls, type) and issubclass(cls, Source)):
         raise TypeError(f"{name} is not a sources.Source subclass")
-    return cls(gate)
+    source = cls(gate)
+    source.signals  # fail at startup, not mid-search, on a source Gems cannot score
+    return source
 
 
-__all__ = ["REQUIRED_KEYS", "Query", "Source", "SOURCES", "load"]
+__all__ = ["COUNT_KEYS", "REQUIRED_KEYS", "Query", "Signals", "Source", "SOURCES", "load"]

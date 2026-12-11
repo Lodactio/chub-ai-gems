@@ -87,7 +87,7 @@ RESULT_RENDER_CHUNK = 60
 SCROLL_MARGIN_PX = 1000
 SHINY_GEM_SCORE_THRESHOLD = 1000
 SHINY_DEPTH_THRESHOLD = 30
-SHINY_CONVERSION_THRESHOLD = 0.15  # conversion uses chats + downloads exposure
+# The Rose (conversion) threshold belongs to the source: Source.rose_conversion
 SHINY_MULTI_MIN_SIGNALS = 2
 CARD_TAG_LIMIT = 4
 SIGNAL_BAR_FULL_SCALE = 3
@@ -229,21 +229,59 @@ def calculate_smoothed_conversion(favorites, n_chats, downloads):
     return (favorites + C_CONV * PRIOR_CONV) / (denominator + C_CONV)
 
 
+def apply_signals(card, signals=None):
+    """Set a card's depth and conversion from the counts its source reports.
+
+    A signal the source cannot support (see sources.Signals) is None, so it is
+    left out of scoring instead of every card getting the same prior value.
+    """
+    signals = signals or source.signals
+    favs, chats, messages = card['favorites'], card['chats'], card['messages']
+    if signals.depth:
+        card['raw_depth'] = messages / chats if chats > 0 else 0.0
+        card['smoothed_depth'] = calculate_smoothed_depth(messages, chats)
+    else:
+        card['raw_depth'] = card['smoothed_depth'] = None
+    if signals.conversion:
+        exposure = signals.exposure_of(card)
+        card['raw_conversion'] = favs / exposure if exposure > 0 else 0.0
+        card['smoothed_conversion'] = calculate_smoothed_conversion(favs, exposure, 0)
+    else:
+        card['raw_conversion'] = card['smoothed_conversion'] = None
+    return card
+
+
+def reported_minimum(count, value):
+    """A minimum on a count the source does not report cannot be met or checked: drop it."""
+    return value if source.signals.reports(count) else 0
+
+
 def calculate_gem_scores(cards):
+    """Gem Score = engagement x ln(favorites + 1), engagement from pool-relative signals.
+
+    Engagement sums each available signal over its pool median (depth capped at
+    DEPTH_CAP_GEM), rescaled to the full weight of both signals, so a card at the
+    medians scores the same whether its source reports one signal or two.
+    """
     if not cards:
         return cards
-    depths = [c['smoothed_depth'] for c in cards]
-    convs = [c['smoothed_conversion'] for c in cards]
-    median_depth = max(statistics.median(depths), MIN_MEDIAN_DEPTH) if depths else 1.0
-    median_conv = max(statistics.median(convs), MIN_MEDIAN_CONVERSION) if convs else 1.0
+    depths = [c['smoothed_depth'] for c in cards if c.get('smoothed_depth') is not None]
+    convs = [c['smoothed_conversion'] for c in cards if c.get('smoothed_conversion') is not None]
+    median_depth = max(statistics.median(depths), MIN_MEDIAN_DEPTH) if depths else None
+    median_conv = max(statistics.median(convs), MIN_MEDIAN_CONVERSION) if convs else None
+    full_weight = DEPTH_MULT_GEM + CONV_MULT_GEM
     for c in cards:
-        norm_depth = c['smoothed_depth'] / median_depth
-        norm_conv = c['smoothed_conversion'] / median_conv
-        gem_depth = min(c['smoothed_depth'], DEPTH_CAP_GEM) / median_depth
-        engagement = (
-            gem_depth * DEPTH_MULT_GEM
-            + norm_conv * CONV_MULT_GEM
-        )
+        parts = weight = 0.0
+        norm_depth = norm_conv = None
+        if median_depth is not None and c.get('smoothed_depth') is not None:
+            norm_depth = c['smoothed_depth'] / median_depth
+            parts += min(c['smoothed_depth'], DEPTH_CAP_GEM) / median_depth * DEPTH_MULT_GEM
+            weight += DEPTH_MULT_GEM
+        if median_conv is not None and c.get('smoothed_conversion') is not None:
+            norm_conv = c['smoothed_conversion'] / median_conv
+            parts += norm_conv * CONV_MULT_GEM
+            weight += CONV_MULT_GEM
+        engagement = parts * full_weight / weight if weight else 0.0
         c['gem_score'] = engagement * math.log(c['favorites'] + 1)
         c['norm_depth'] = norm_depth
         c['norm_conv'] = norm_conv
@@ -281,12 +319,10 @@ def fetch_showcase_topic(topic):
         cards = []
         for node in nodes:
             card = source.card(node, query)
-            if not card or card['chats'] < SHOWCASE_MIN_CHATS or card['messages'] < SHOWCASE_MIN_MESSAGES:
+            if (not card or card['chats'] < reported_minimum('chats', SHOWCASE_MIN_CHATS)
+                    or card['messages'] < reported_minimum('messages', SHOWCASE_MIN_MESSAGES)):
                 continue
-            card['smoothed_depth'] = calculate_smoothed_depth(card['messages'], card['chats'])
-            card['smoothed_conversion'] = calculate_smoothed_conversion(
-                card['favorites'], card['chats'], card['downloads'])
-            cards.append(card)
+            cards.append(apply_signals(card))
 
         # Exclude unwanted tags
         exclude = topic.get('exclude_tags', [])
@@ -366,7 +402,8 @@ def get_showcase_data():
 @app.get("/")
 @app.get("/search")
 def home():
-    return render_template("gallery.html", sorts=SORT_KEYS, source=source.label)
+    return render_template("gallery.html", sorts=available_sorts(), source=source.label,
+                           counts=source.signals.counts)
 
 
 @app.route('/api/showcase')
@@ -421,15 +458,17 @@ def rss_feed(category=None):
         topic = xml_escape(item.get('topic', ''))
         link = xml_escape(item.get('url', ''))
         score = round(item.get('gem_score', 0))
-        depth = round(item.get('smoothed_depth', 0))
-        conv = round(item.get('smoothed_conversion', 0) * 100, 1)
+        depth, conv = item.get('smoothed_depth'), item.get('smoothed_conversion')
+        # Only the signals the source can score.
+        signals = ''.join([f" | Depth: {round(depth)}" if depth is not None else "",
+                           f" | Conv: {round(conv * 100, 1)}%" if conv is not None else ""])
 
         rss_items += f"""
         <item>
             <title>💎 {score} — {name}</title>
             <link>{link}</link>
             <guid>{link}</guid>
-            <description>{topic} | Depth: {depth} | Conv: {conv}% | by @{author}</description>
+            <description>{topic}{signals} | by @{author}</description>
             <pubDate>{now}</pubDate>
             <category>{topic}</category>
         </item>"""
@@ -452,15 +491,27 @@ def rss_feed(category=None):
     return response
 
 
+def _signal(name):
+    # Cards without the signal (its source cannot score it) sort last.
+    return lambda x: -1 if x.get(name) is None else x[name]
+
+
 SORT_KEYS = {
     'gem_score': lambda x: x.get('gem_score', 0),
-    'depth': lambda x: x['smoothed_depth'],
-    'conversion': lambda x: x['smoothed_conversion'],
+    'depth': _signal('smoothed_depth'),
+    'conversion': _signal('smoothed_conversion'),
     'favorites': lambda x: x['favorites'],
     'downloads': lambda x: x['downloads'],
     'chats': lambda x: x['chats'],
     'messages': lambda x: x['messages'],
 }
+
+
+def available_sorts():
+    """The sorts that mean something for this source: no Depth sort without depth."""
+    signals = source.signals
+    needs = {'depth': signals.depth, 'conversion': signals.conversion}
+    return [s for s in SORT_KEYS if needs.get(s, signals.reports(s) if s != 'gem_score' else True)]
 
 
 def _sorted_response(entry, sort_strategy):
@@ -477,7 +528,7 @@ def parameters():
     exclude_set = {t.lower().strip() for t in exclude_raw.split(',') if t.strip()}
     inclusive_or = request.args.get('inclusive_or', 'true') == 'true'
     sort_strategy = request.args.get('sort', 'gem_score')
-    if sort_strategy not in ('gem_score', 'depth', 'conversion', 'favorites', 'downloads', 'chats', 'messages'):
+    if sort_strategy not in available_sorts():
         sort_strategy = 'gem_score'
     try: min_favs = max(0, min(int(request.args.get('min_favs', '0') or 0), MAX_COUNT_FILTER))
     except (ValueError, TypeError): min_favs = 0
@@ -485,6 +536,9 @@ def parameters():
     except (ValueError, TypeError): min_chats = 0
     try: min_msgs = max(0, min(int(request.args.get('min_msgs', '0') or 0), MAX_COUNT_FILTER))
     except (ValueError, TypeError): min_msgs = 0
+    min_favs, min_chats, min_msgs = (reported_minimum('favorites', min_favs),
+                                     reported_minimum('chats', min_chats),
+                                     reported_minimum('messages', min_msgs))
     nsfw = request.args.get('nsfw', 'true') == 'true'
 
     def parse_days(name):
@@ -594,14 +648,8 @@ def execute(job):
                 except (ValueError, TypeError):
                     pass
 
-            card.update(
-                raw_depth=messages / chats if chats > 0 else 0.0,
-                raw_conversion=favs / chats if chats > 0 else 0.0,
-                smoothed_depth=calculate_smoothed_depth(messages, chats),
-                smoothed_conversion=calculate_smoothed_conversion(favs, chats, card['downloads']),
-                days_old=days_old,
-                found_in=sorted(entry['found_in']),
-            )
+            apply_signals(card)
+            card.update(days_old=days_old, found_in=sorted(entry['found_in']))
             processed.append(card)
 
         processed = calculate_gem_scores(processed)
@@ -645,9 +693,11 @@ def topic_rows():
 
 
 def rarity(c):
+    # A signal the source cannot score never makes a card shiny.
+    depth, conv = c.get("smoothed_depth"), c.get("smoothed_conversion")
     signals = [c["gem_score"] >= SHINY_GEM_SCORE_THRESHOLD,
-               c["smoothed_depth"] >= SHINY_DEPTH_THRESHOLD,
-               c["smoothed_conversion"] >= SHINY_CONVERSION_THRESHOLD]
+               depth is not None and depth >= SHINY_DEPTH_THRESHOLD,
+               conv is not None and conv >= source.signals.rose_conversion]
     if sum(signals) >= SHINY_MULTI_MIN_SIGNALS:
         return "Prismatic"
     return next((name for name, active in zip(("Gold","Sapphire","Rose"),signals) if active), "Obsidian")
@@ -655,8 +705,7 @@ def rarity(c):
 
 def score_catalog(cards):
     for c in cards:
-        c["smoothed_depth"] = calculate_smoothed_depth(c["messages"], c["chats"])
-        c["smoothed_conversion"] = calculate_smoothed_conversion(c["favorites"], c["chats"], c["downloads"])
+        apply_signals(c)
     return calculate_gem_scores(cards)
 
 
@@ -664,9 +713,15 @@ def topic_key(topic):
     """The full-search key behind a discovery topic row (same shape as parameters())."""
     tags = ','.join(sorted({t.strip().lower() for t in topic.get('tags', '').split(',') if t.strip()}))
     return (topic.get('query', '').lower().strip(), tags, not topic.get('exclusive'),
-            topic.get('min_favs', 0), SHOWCASE_MIN_CHATS, SHOWCASE_MIN_MESSAGES, True,
+            topic.get('min_favs', 0), *catalog_minima(), True,
             frozenset(t.lower().strip() for t in topic.get('exclude_tags', []) if t.strip()),
             None, None, '')
+
+
+def catalog_minima():
+    """Minimum chats and messages for topic rows, on the counts the source reports."""
+    return (reported_minimum('chats', SHOWCASE_MIN_CHATS),
+            reported_minimum('messages', SHOWCASE_MIN_MESSAGES))
 
 
 def discovery_searches():
@@ -691,7 +746,9 @@ def rate_authors(cards):
         if len(own) < AUTHOR_MIN_CARDS:
             continue
         top = max(own, key=lambda c: c.get('gem_score', 0))
-        totals = {k: sum(c.get(k) or 0 for c in own) for k in ('favorites', 'chats', 'messages', 'downloads')}
+        signals = source.signals
+        totals = {k: sum(c.get(k) or 0 for c in own)
+                  for k in dict.fromkeys(('favorites', 'chats', 'messages', 'downloads', *signals.exposure))}
         tag_counts = Counter(t for c in own for t in c.get('topics', []))
         authors.append({
             'kind': 'author',
@@ -707,10 +764,8 @@ def rate_authors(cards):
             '_tags': {t.strip().casefold() for t in tag_counts},
             '_text': ' '.join([top['author'], *tag_counts]).casefold(),
             **totals,
-            'smoothed_depth': calculate_smoothed_depth(totals['messages'], totals['chats']),
-            'smoothed_conversion': calculate_smoothed_conversion(
-                totals['favorites'], totals['chats'], totals['downloads']),
         })
+        apply_signals(authors[-1], signals)
     calculate_gem_scores(authors)
     for a in authors:
         a['rarity'] = rarity(a)
@@ -718,8 +773,13 @@ def rate_authors(cards):
 
 
 def favorite_confidence(card):
-    """Instant Favorites ranking: conversion lower bound with the scoring prior."""
-    return conversion_confidence(card, C_CONV, PRIOR_CONV)
+    """Instant Favorites ranking: conversion lower bound with the scoring prior.
+
+    None when the source has no conversion signal (the row then stays empty)."""
+    signals = source.signals
+    if not signals.conversion:
+        return None
+    return conversion_confidence(card, C_CONV, PRIOR_CONV, exposure=signals.exposure)
 
 
 # The card source (sources/): Chub unless GEMS_SOURCE names another adapter.
@@ -727,8 +787,9 @@ def favorite_confidence(card):
 gate = UpstreamGate()
 source = sources.load(os.getenv("GEMS_SOURCE", "chub"), gate)
 gate.label = source.label
-catalog = Catalog(score_catalog, rarity, topic_rows, (SHOWCASE_MIN_CHATS, SHOWCASE_MIN_MESSAGES),
+catalog = Catalog(score_catalog, rarity, topic_rows, catalog_minima(),
                   discovery_searches, favorite_confidence, rate_authors,
+                  counts=lambda: source.signals.counts,
                   path=os.getenv("GEMS_CATALOG_PATH") or (
                       "data/discovery.sqlite3" if source.name == "chub"
                       else f"data/discovery-{source.name}.sqlite3"))
@@ -769,7 +830,7 @@ def catalog_results():
     has_filters = any((key[0], key[1], *key[3:6], key[7], key[8] is not None, key[9] is not None, key[10]))
     cards = [c for c in pool if matches(c, key)] if has_filters else pool
     if "sort" in request.args:
-        cards = sorted(cards,key=SORT_KEYS[sort], reverse=True)
+        cards = sorted(cards, key=SORT_KEYS[sort], reverse=True)
     offset = max(0,request.args.get("offset", 0, type=int))
     limit = min(60,max(1,request.args.get("limit", 48, type=int)))
     return jsonify(results=[public(c) for c in cards[offset:offset+limit]], total=len(cards),

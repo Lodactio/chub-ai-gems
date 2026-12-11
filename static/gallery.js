@@ -5,6 +5,10 @@ const home = location.pathname === "/";
 const catalogMode = params.get("source") === "catalog";
 // The card source's display name, from GEMS_SOURCE on the server (default Chub).
 const SOURCE = document.body.dataset.source || "Chub";
+// The counts that source reports; the others are hidden rather than shown as 0.
+const COUNTS = new Set(
+  (document.body.dataset.counts || "favorites,chats,messages,downloads").split(","),
+);
 const form = $("search"),
   advanced = $("advanced");
 let view =
@@ -56,13 +60,26 @@ function art(c, cls = "portrait") {
   img.src = c.avatar_url;
   return img;
 }
+function signals(c, classed) {
+  // Depth and conversion, leaving out any the card's source cannot score.
+  const out = [];
+  if (c.smoothed_depth != null)
+    out.push(
+      el("span", "Depth " + c.smoothed_depth.toFixed(1), classed && "depth"),
+    );
+  if (c.smoothed_conversion != null)
+    out.push(
+      el(
+        "span",
+        "Conv " + Math.round(c.smoothed_conversion * 100) + "%",
+        classed && "conv",
+      ),
+    );
+  return out;
+}
 function metrics(c) {
   const m = el("div", undefined, "metrics");
-  m.append(
-    el("span", "◆ " + c.gem_score.toFixed(1)),
-    el("span", "Depth " + c.smoothed_depth.toFixed(1)),
-    el("span", "Conv " + Math.round(c.smoothed_conversion * 100) + "%"),
-  );
+  m.append(el("span", "◆ " + c.gem_score.toFixed(1)), ...signals(c));
   m.firstChild.title = "Gem Score";
   return m;
 }
@@ -80,10 +97,18 @@ function fmt(n) {
 }
 function stats(c) {
   const s = el("div", undefined, "stats");
+  // Up to three counts the source reports (favorites, chats, messages on Chub).
+  const counts = [
+    ["favorites", "fav", "♥ ", "Favorites"],
+    ["chats", "chat", "💬 ", "Chats"],
+    ["messages", "msg", "✉ ", "Messages"],
+    ["downloads", "dl", "⤓ ", "Downloads"],
+  ]
+    .filter(([key]) => COUNTS.has(key))
+    .slice(0, 3)
+    .map(([key, cls, icon, title]) => [cls, icon + fmt(c[key]), title]);
   for (const [cls, text, title] of [
-    ["fav", "♥ " + fmt(c.favorites), "Favorites"],
-    ["chat", "💬 " + fmt(c.chats), "Chats"],
-    ["msg", "✉ " + fmt(c.messages), "Messages"],
+    ...counts,
     ["age", c.days_old == null ? "" : c.days_old + "d", "Days since creation"],
   ]) {
     if (!text) continue;
@@ -115,16 +140,13 @@ function authorCard(c) {
     gem = el("span", "◆ " + c.gem_score.toFixed(1), "gem");
   gem.title = "Author Gem Score";
   figure.append(art(c), gem, ...badge(c));
-  const signals = el("div", undefined, "metrics");
-  signals.append(
-    el("span", "Depth " + c.smoothed_depth.toFixed(1), "depth"),
-    el("span", "Conv " + Math.round(c.smoothed_conversion * 100) + "%", "conv"),
-  );
+  const shown = el("div", undefined, "metrics");
+  shown.append(...signals(c, true));
   const info = el("div", undefined, "info");
   info.append(
     el("strong", "@" + c.author),
     el("div", c.card_count + " cards in catalog", "by"),
-    signals,
+    shown,
     stats({ ...c, days_old: null }),
   );
   a.append(figure, info);
@@ -138,17 +160,14 @@ function card(c, research) {
     gem = el("span", "◆ " + c.gem_score.toFixed(1), "gem");
   gem.title = "Gem Score";
   figure.append(art(c), gem, ...badge(c));
-  const signals = el("div", undefined, "metrics");
-  signals.append(
-    el("span", "Depth " + c.smoothed_depth.toFixed(1), "depth"),
-    el("span", "Conv " + Math.round(c.smoothed_conversion * 100) + "%", "conv"),
-  );
+  const shown = el("div", undefined, "metrics");
+  shown.append(...signals(c, true));
   const info = el("div", undefined, "info");
   if (research) info.append(el("small", c.rarity));
   info.append(
     el("strong", c.name),
     el("div", "by " + c.author, "by"),
-    signals,
+    shown,
     stats(c),
   );
   if (research) {
@@ -156,6 +175,7 @@ function card(c, research) {
       ["Depth", c.norm_depth],
       ["Conversion", c.norm_conv],
     ]) {
+      if (value == null) continue; // the source cannot score this signal
       const label = el("label", name, "signal"),
         bar = el("meter");
       bar.max = Math.max(3, value);
@@ -168,7 +188,7 @@ function card(c, research) {
       el(
         "p",
         [
-          fmt(c.downloads) + " downloads",
+          ...(COUNTS.has("downloads") ? [fmt(c.downloads) + " downloads"] : []),
           c.created_at
             ? "Created " + String(c.created_at).slice(0, 10)
             : "Age unknown",
