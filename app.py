@@ -721,6 +721,26 @@ def topic_key(topic):
             None, None, '')
 
 
+def row_search(row_id):
+    """The search parameters behind a topic row, as /search URL parameters, so a
+    row's "Search all" link runs the row's own search instead of a broad one.
+    None for the catalog-wide rows (Crown Jewels, ...), whose search has none."""
+    topic = dict(topic_rows()).get(row_id)
+    if topic is None:
+        return None
+    min_chats, min_msgs = catalog_minima()
+    search = {
+        'query': topic.get('query', ''),
+        'topics': ','.join(t.strip() for t in topic.get('tags', '').split(',') if t.strip()),
+        'inclusive_or': 'false' if topic.get('exclusive') else 'true',
+        'exclude_tags': ','.join(topic.get('exclude_tags', [])),
+        'min_favs': topic.get('min_favs', 0),
+        'min_chats': min_chats,
+        'min_msgs': min_msgs,
+    }
+    return {k: str(v) for k, v in search.items() if v not in ('', 0, 'true')}
+
+
 def catalog_minima():
     """Minimum chats and messages for topic rows, on the counts the source reports."""
     return (reported_minimum('chats', SHOWCASE_MIN_CHATS),
@@ -842,7 +862,8 @@ def catalog_results():
     offset = max(0,request.args.get("offset", 0, type=int))
     limit = min(60,max(1,request.args.get("limit", 48, type=int)))
     return jsonify(results=[public(c) for c in cards[offset:offset+limit]], total=len(cards),
-                   version=snap["version"], title=row["title"] if row else "Catalog", source="catalog")
+                   version=snap["version"], title=row["title"] if row else "Catalog", source="catalog",
+                   search=row_search(row["id"]) if row else None)
 
 
 @app.get("/api/queue")
